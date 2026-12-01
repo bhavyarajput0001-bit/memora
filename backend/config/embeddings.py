@@ -8,7 +8,7 @@ EMBEDDING_MODEL = os.environ.get(
 )
 
 # Backend options: "local" (sentence-transformers) or "api" (OpenRouter/other)
-EMBEDDING_BACKEND = os.environ.get("MEMORA_EMBEDDING_BACKEND", "local").lower()
+EMBEDDING_BACKEND = os.environ.get("MEMORA_EMBEDDING_BACKEND", "auto").lower()
 
 # API-based embedding config
 EMBEDDING_API_BASE_URL = os.environ.get("MEMORA_EMBEDDING_API_BASE_URL", "")

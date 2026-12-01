@@ -1,185 +1,104 @@
-"""MEMORA document search/retrieval API route."""
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from typing import Optional, List
+"""MEMORA documents API."""
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import func
 
 from backend.db import get_session
-from backend.models import Document, Chunk, Fact, Entity
+from backend.models import Chunk, Document, DocumentEntity, Fact
 from backend.services import retrieval
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 
 
 class SearchRequest(BaseModel):
-    query: str
+    query: str = Field(min_length=1, max_length=2000)
     source_type: Optional[str] = None
-    limit: int = 10
+    limit: int = Field(10, ge=1, le=50)
 
 
-class DocumentDetail(BaseModel):
-    id: str
-    filename: str
-    source_type: str
-    title: Optional[str]
-    page_count: Optional[int]
-    upload_time: str
-    fact_count: int
-    entity_count: int
-    snippet: str
-
-
-@router.get("/")
-async def list_documents(
-    source_type: Optional[str] = None,
-    limit: int = 20,
-    offset: int = 0,
-):
-    """List all documents with optional type filter."""
+def list_documents_data(source_type: Optional[str], limit: int, offset: int) -> dict:
+    """Documents with chunk/fact/entity counts — 4 queries total regardless of page size."""
     with get_session() as db:
-        query = db.query(Document)
+        q = db.query(Document)
         if source_type:
-            query = query.filter(Document.source_type == source_type)
-        
-        docs = (
-            query
-            .order_by(Document.upload_time.desc())
-            .offset(offset)
-            .limit(limit)
-            .all()
-        )
-        
-        # Get counts for each document
-        results = []
-        for doc in docs:
-            fact_count = db.query(Fact).filter(Fact.source_id == doc.id).count()
-            entity_count = db.query(Entity).filter(Entity.sources_json.contains([doc.id])).count()
-            
-            results.append({
-                "id": doc.id,
-                "filename": doc.filename,
-                "source_type": doc.source_type,
-                "title": doc.title,
-                "page_count": doc.page_count,
-                "upload_time": doc.upload_time.isoformat(),
-                "fact_count": fact_count,
-                "entity_count": entity_count,
-            })
-        
+            q = q.filter(Document.source_type == source_type)
+        total = q.count()
+        docs = q.order_by(Document.upload_time.desc()).offset(offset).limit(limit).all()
+        ids = [d.id for d in docs]
+
+        def counts(column):
+            if not ids:
+                return {}
+            return dict(db.query(column, func.count()).filter(column.in_(ids)).group_by(column).all())
+
+        chunks = counts(Chunk.document_id)
+        facts = counts(Fact.source_id)
+        entities = counts(DocumentEntity.document_id)
         return {
-            "documents": results,
-            "total": len(results),
+            "documents": [
+                {
+                    "id": d.id, "filename": d.filename, "source_type": d.source_type, "title": d.title,
+                    "page_count": d.page_count,
+                    "upload_time": d.upload_time.isoformat() if d.upload_time else None,
+                    "chunk_count": chunks.get(d.id, 0), "fact_count": facts.get(d.id, 0),
+                    "entity_count": entities.get(d.id, 0),
+                }
+                for d in docs
+            ],
+            "count": len(docs),
+            "total": total,
         }
 
 
+@router.get("")
+def list_documents(source_type: Optional[str] = None,
+                   limit: int = Query(20, ge=1, le=200), offset: int = Query(0, ge=0)):
+    return list_documents_data(source_type, limit, offset)
+
+
 @router.post("/search")
-async def search_documents(request: SearchRequest):
-    """Search documents by query using hybrid search."""
-    try:
-        results = retrieval.hybrid_search(
-            query=request.query,
-            limit=request.limit,
-            source_type=request.source_type,
-        )
-        return {"results": results, "count": len(results)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Search failed: {str(e)}")
+def search_documents(request: SearchRequest):
+    results = retrieval.index.search(request.query, limit=request.limit, source_type=request.source_type)
+    return {"results": results, "count": len(results)}
 
 
 @router.get("/{doc_id}")
-async def get_document_detail(doc_id: str):
-    """Get detailed information about a document including its chunks and facts."""
+def get_document_detail(doc_id: str, chunk_limit: int = Query(50, ge=1, le=1000)):
     with get_session() as db:
-        doc = db.query(Document).filter(Document.id == doc_id).first()
+        doc = db.get(Document, doc_id)
         if not doc:
             raise HTTPException(status_code=404, detail="Document not found")
-        
-        # Get chunks
-        chunks = (
-            db.query(Chunk)
-            .filter(Chunk.document_id == doc_id)
-            .order_by(Chunk.position)
-            .all()
-        )
-        
-        # Get facts
-        facts = (
-            db.query(Fact)
-            .filter(Fact.source_id == doc_id)
-            .all()
-        )
-        
-        # Get entities
-        entities = []
-        for fact in facts[:20]:  # Limit to avoid heavy queries
-            # Parse subject/object to find entities
-            pass
-        
+        chunks = db.query(Chunk).filter(Chunk.document_id == doc_id).order_by(Chunk.position).limit(chunk_limit).all()
+        facts = db.query(Fact).filter(Fact.source_id == doc_id).limit(200).all()
+        total_chunks = db.query(func.count(Chunk.id)).filter(Chunk.document_id == doc_id).scalar()
         return {
             "document": {
-                "id": doc.id,
-                "filename": doc.filename,
-                "source_type": doc.source_type,
-                "title": doc.title,
-                "page_count": doc.page_count,
-                "upload_time": doc.upload_time.isoformat(),
+                "id": doc.id, "filename": doc.filename, "source_type": doc.source_type, "title": doc.title,
+                "page_count": doc.page_count, "upload_time": doc.upload_time.isoformat() if doc.upload_time else None,
                 "extraction_method": doc.extraction_method,
+                "extraction": (doc.metadata_json or {}).get("extraction"),
             },
-            "chunks": [
-                {
-                    "id": c.id,
-                    "page": c.page,
-                    "section": c.section,
-                    "text": c.text[:500],
-                    "position": c.position,
-                }
-                for c in chunks[:50]  # Limit chunks
-            ],
-            "facts": [
-                {
-                    "subject": f.subject,
-                    "predicate": f.predicate,
-                    "object": f.object,
-                    "confidence": f.confidence,
-                    "status": f.status,
-                }
-                for f in facts[:20]
-            ],
-            "stats": {
-                "total_chunks": len(chunks),
-                "total_facts": len(facts),
-            }
+            "chunks": [{"id": c.id, "page": c.page, "section": c.section, "text": c.text, "position": c.position}
+                       for c in chunks],
+            "facts": [{"id": f.id, "subject": f.subject, "predicate": f.predicate, "object": f.object,
+                       "confidence": f.confidence, "status": f.status,
+                       "snippet": (f.source_location or {}).get("snippet")} for f in facts],
+            "stats": {"total_chunks": total_chunks, "total_facts": len(facts)},
         }
 
 
 @router.get("/{doc_id}/chunks")
-async def get_document_chunks(
-    doc_id: str,
-    page: Optional[int] = None,
-    limit: int = 20,
-):
-    """Get chunks for a specific document with optional pagination."""
+def get_document_chunks(doc_id: str, page: Optional[int] = None, limit: int = Query(50, ge=1, le=1000)):
     with get_session() as db:
-        doc = db.query(Document).filter(Document.id == doc_id).first()
-        if not doc:
+        if not db.get(Document, doc_id):
             raise HTTPException(status_code=404, detail="Document not found")
-        
-        query = db.query(Chunk).filter(Chunk.document_id == doc_id)
+        q = db.query(Chunk).filter(Chunk.document_id == doc_id)
         if page is not None:
-            query = query.filter(Chunk.page == page)
-        
-        chunks = query.order_by(Chunk.position).limit(limit).all()
-        
-        return {
-            "document_id": doc_id,
-            "chunks": [
-                {
-                    "id": c.id,
-                    "page": c.page,
-                    "section": c.section,
-                    "text": c.text,
-                    "position": c.position,
-                }
-                for c in chunks
-            ],
-            "total": len(chunks),
-        }
+            q = q.filter(Chunk.page == page)
+        chunks = q.order_by(Chunk.position).limit(limit).all()
+        return {"document_id": doc_id,
+                "chunks": [{"id": c.id, "page": c.page, "section": c.section, "text": c.text, "position": c.position}
+                           for c in chunks],
+                "total": len(chunks)}

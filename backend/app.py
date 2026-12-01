@@ -25,6 +25,7 @@ from backend.api.routes import (
     documents_router,
     connectors_router,
     graph_router,
+    events_router,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -92,6 +93,7 @@ for _router in (
     documents_router,
     connectors_router,
     graph_router,
+    events_router,
 ):
     app.include_router(_router, dependencies=_protected)
 

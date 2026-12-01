@@ -28,7 +28,7 @@ def _headers() -> dict:
 
 def chat(
     messages: list[dict],
-    model: str = "nvidia/nemotron-3.5-lightning-30b-a3b",
+    model: Optional[str] = None,
     temperature: float = 0.1,
     max_tokens: int = 2000,
     tools: Optional[list[dict]] = None,
@@ -36,6 +36,8 @@ def chat(
     thinking: bool = False,
 ) -> dict:
     """Call an OpenAI-compatible chat completions API. Returns the full response dict."""
+    if not model or model == "auto":
+        model = LLM_MODEL_FAST
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -65,6 +67,9 @@ def chat(
                 continue
             raise LLMError(f"LLM returned {resp.status_code}: {resp.text[:500]}")
         except httpx.HTTPError as e:
+            # Unreachable endpoint: retrying only adds latency.
+            if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+                raise LLMError(f"LLM unreachable at {LLM_BASE_URL}: {e}") from e
             if attempt < 2:
                 time.sleep(2)
                 continue
@@ -75,25 +80,32 @@ def chat(
 
 def chat_json(
     messages: list[dict],
-    model: str = "auto",
+    model: Optional[str] = None,
     temperature: float = 0.1,
     max_tokens: int = 2000,
     timeout_s: Optional[float] = None,
 ) -> dict:
     """Call LLM and parse the response as JSON. Retries once with a fix-up prompt."""
     raw = chat(messages, model=model, temperature=temperature, max_tokens=max_tokens, timeout_s=timeout_s)
-    content = _extract_content(raw)
+    return parse_json_content(_extract_content(raw))
+
+
+def parse_json_content(content: str):
+    """Parse JSON from a model reply, tolerating ```json fences and surrounding prose."""
+    content = (content or "").strip()
+    fenced = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", content)
+    if fenced:
+        content = fenced.group(1)
     try:
         return json.loads(content)
     except json.JSONDecodeError:
-        # Try to extract JSON from the response
-        match = re.search(r"\{[\s\S]*\}", content)
+        match = re.search(r"\{[\s\S]*\}|\[[\s\S]*\]", content)
         if match:
             try:
                 return json.loads(match.group(0))
             except json.JSONDecodeError:
                 pass
-        raise
+        raise LLMError("LLM did not return valid JSON")
 
 
 def _extract_content(response: dict) -> str:

@@ -106,6 +106,7 @@ export const useToasts = (): ErrorToast[] => {
 // ============================================================
 
 interface ErrorBoundaryProps {
+  children?: ReactNode;
   fallback?: ReactNode;
   onReset?: () => void;
 }

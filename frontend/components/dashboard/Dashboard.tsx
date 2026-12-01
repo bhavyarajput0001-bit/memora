@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Send,
   FileText,
@@ -59,6 +60,10 @@ type UploadType = "pdf" | "screenshot" | "email" | "calendar" | "notes";
 
 export default function Dashboard() {
   const [query, setQuery] = useState("");
+  const router = useRouter();
+  const askQuestion = () => {
+    if (query.trim()) router.push(`/ask?q=${encodeURIComponent(query.trim())}`);
+  };
   const [isFocused, setIsFocused] = useState(false);
   const [stats, setStats] = useState({
     facts: 0,
@@ -86,92 +91,29 @@ export default function Dashboard() {
   };
 
   const loadDashboardData = async () => {
-    try {
-      setLoading(true);
-
-      // Consolidated API call - fetches all dashboard data in one request
-      const dashboardResponse = await api.getDashboardData();
-      
-      if (dashboardResponse.success && dashboardResponse.data) {
-        const { stats, activities, conflicts } = dashboardResponse.data;
-        
-        // Update stats
-        if (stats) {
-          setStats({
-            facts: stats.total_facts || 0,
-            entities: stats.total_entities || 0,
-            events: stats.recent_facts?.length || 0,
-            relationships: 0,
-            sources: stats.total_documents || 0,
-          });
-        }
-
-        // Update recent activities
-        if (activities) {
-          setRecentActivities(activities);
-          setLastSynced(new Date().toLocaleTimeString());
-        }
-
-        // Update conflicts
-        if (conflicts) {
-          setConflicts(conflicts);
-        }
-      } else {
-        // Fallback to individual calls if consolidated fails
-        await Promise.allSettled([
-          loadStats(),
-          loadActivities(),
-          loadEvents(),
-          loadConflicts(),
-        ]);
-      }
-    } catch (error) {
+    setLoading(true);
+    const res = await api.getDashboardData(30);
+    if (res.success) {
+      const { stats, activities, events, conflicts } = res.data;
+      setStats({
+        facts: stats.total_facts || 0,
+        entities: stats.total_entities || 0,
+        events: stats.total_events || 0,
+        relationships: stats.total_relationships || 0,
+        sources: stats.total_documents || 0,
+      });
+      setRecentActivities((activities || []).slice(0, 5));
+      setUpcomingEvents((events || []).filter((e) => new Date(e.date) >= new Date(new Date().toDateString())).slice(0, 3));
+      setConflicts((conflicts || []).slice(0, 3));
+      setLastSynced(new Date().toLocaleTimeString());
+    } else {
       showToast({
         severity: "error",
         title: "Failed to load dashboard",
-        description: error instanceof Error ? error.message : "An unknown error occurred",
-      });
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  // Individual load functions for fallback
-  const loadStats = async () => {
-    const statsResponse = await api.getMemoryStats();
-    if (statsResponse.success) {
-      setStats({
-        facts: statsResponse.data.total_facts || 0,
-        entities: statsResponse.data.total_entities || 0,
-        events: statsResponse.data.recent_facts?.length || 0,
-        relationships: 0,
-        sources: statsResponse.data.total_documents || 0,
+        description: res.error || "The MEMORA backend is unreachable",
       });
     }
-  };
-
-  const loadActivities = async () => {
-    const activitiesResponse = await api.getTimeline(7);
-    if (activitiesResponse.success) {
-      setRecentActivities(activitiesResponse.data.events?.slice(0, 5) || []);
-      setLastSynced(new Date().toLocaleTimeString());
-    }
-  };
-
-  const loadEvents = async () => {
-    const eventsResponse = await api.getTimeline(30);
-    if (eventsResponse.success) {
-      setUpcomingEvents(
-        eventsResponse.data.events?.filter((e: any) => new Date(e.date) > new Date()).slice(0, 3) || []
-      );
-    }
-  };
-
-  const loadConflicts = async () => {
-    const conflictsResponse = await api.getConflicts();
-    if (conflictsResponse.success) {
-      setConflicts(conflictsResponse.data.conflicts?.slice(0, 3) || []);
-    }
+    setLoading(false);
   };
 
   const containerVariants = {
@@ -253,10 +195,11 @@ export default function Dashboard() {
             onChange={(e) => setQuery(e.target.value)}
             onFocus={() => setIsFocused(true)}
             onBlur={() => setIsFocused(false)}
+            onKeyDown={(e) => e.key === "Enter" && askQuestion()}
             placeholder="What do you need to remember? Ask about a person, project, deadline..."
             className="flex-1 bg-transparent text-slate-200 placeholder-slate-500 text-base outline-none"
           />
-          <button className="btn-press px-5 py-2.5 bg-gradient-to-r from-cyan-500 to-cyan-600 hover:from-cyan-600 hover:to-cyan-700 text-white rounded-xl text-sm font-semibold transition-all duration-200 shadow-lg shadow-cyan-500/30 hover:shadow-cyan-500/50">
+          <button onClick={askQuestion} disabled={!query.trim()} className="btn-press px-5 py-2.5 bg-gradient-to-r from-cyan-500 to-cyan-600 hover:from-cyan-600 hover:to-cyan-700 text-white rounded-xl text-sm font-semibold transition-all duration-200 shadow-lg shadow-cyan-500/30 hover:shadow-cyan-500/50">
             Ask
           </button>
         </motion.div>

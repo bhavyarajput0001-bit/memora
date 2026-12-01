@@ -1,105 +1,44 @@
-"""Relationship inference service for MEMORA."""
-import logging
-from typing import Optional
-from collections import defaultdict
+"""MEMORA relationship queries over stored relationships and entity-linking facts."""
+from sqlalchemy import func, or_
+from sqlalchemy.orm import aliased
 
 from backend.db import get_session
-from backend.models import Entity, Fact, Relationship, Chunk
-from backend.services.embeddings import encode_single, cosine_similarity
-
-logger = logging.getLogger(__name__)
+from backend.models import Entity, Fact, Relationship
 
 
-def infer_relationships() -> list[dict]:
-    """
-    Infer new relationships from existing facts and co-occurrence patterns.
-    Returns list of inferred relationships.
-    """
+def get_entity_relationships(entity_name: str, limit: int = 100) -> list[dict]:
+    """Relationships and facts that involve `entity_name` (canonical name, case-insensitive)."""
+    name = entity_name.strip().lower()
+    out: list[dict] = []
     with get_session() as db:
-        facts = db.query(Fact).all()
-        entities = db.query(Entity).all()
-
-        # Build entity-fact map
-        entity_facts = defaultdict(list)
-        for fact in facts:
-            entity_facts[fact.subject].append(fact)
-            if fact.object:
-                entity_facts[fact.object].append(fact)
-
-        # Find entities that frequently appear together
-        entity_cooccurrence = defaultdict(lambda: defaultdict(int))
-        for fact in facts:
-            if fact.subject and fact.object:
-                entity_cooccurrence[fact.subject][fact.object] += 1
-                entity_cooccurrence[fact.object][fact.subject] += 1
-
-        # Infer relationships
-        inferred = []
-        for ent1, neighbors in entity_cooccurrence.items():
-            for ent2, count in neighbors.items():
-                if ent1 >= ent2:
-                    continue
-                if count >= 2:  # At least 2 co-occurrences
-                    inferred.append({
-                        "subject": ent1,
-                        "object": ent2,
-                        "predicate": "related_to",
-                        "confidence": min(count * 0.3, 0.9),
-                        "source": "co_occurrence",
-                        "strength": count,
-                    })
-
-        return inferred
-
-
-def get_entity_relationships(entity_name: str) -> list[dict]:
-    """Get all relationships for an entity."""
-    with get_session() as db:
+        subj, obj = aliased(Entity), aliased(Entity)
+        rels = (
+            db.query(Relationship, subj.canonical_name, obj.canonical_name)
+            .join(subj, subj.id == Relationship.subject_entity_id)
+            .join(obj, obj.id == Relationship.object_entity_id)
+            .filter(or_(func.lower(subj.canonical_name) == name, func.lower(obj.canonical_name) == name))
+            .limit(limit).all()
+        )
+        for r, s, o in rels:
+            out.append({"subject": s, "predicate": r.predicate, "object": o, "confidence": r.confidence,
+                        "source_id": r.source_id, "origin": "relationship"})
         facts = db.query(Fact).filter(
-            (Fact.subject == entity_name) | (Fact.object == entity_name)
-        ).all()
-
-        relationships = []
-        for fact in facts:
-            other = fact.object if fact.subject == entity_name else fact.subject
-            relationships.append({
-                "subject": fact.subject,
-                "predicate": fact.predicate,
-                "object": fact.object,
-                "confidence": fact.confidence,
-                "source_id": fact.source_id,
-            })
-
-        return relationships
+            or_(func.lower(Fact.subject) == name, func.lower(Fact.object) == name)).limit(limit).all()
+        for f in facts:
+            out.append({"subject": f.subject, "predicate": f.predicate, "object": f.object,
+                        "confidence": f.confidence, "source_id": f.source_id, "origin": "fact"})
+    return out[:limit]
 
 
 def search_relationships(query: str, limit: int = 10) -> list[dict]:
-    """Search for relationships matching a query."""
+    q = query.strip().lower()
+    if not q:
+        return []
     with get_session() as db:
-        facts = db.query(Fact).all()
-
-        query_lower = query.lower()
-        results = []
-
-        for fact in facts:
-            # Check if query matches subject, predicate, or object
-            score = 0.0
-            if query_lower in fact.subject.lower():
-                score += 0.5
-            if query_lower in fact.predicate.lower():
-                score += 0.5
-            if fact.object and query_lower in fact.object.lower():
-                score += 0.3
-
-            if score > 0:
-                results.append({
-                    "subject": fact.subject,
-                    "predicate": fact.predicate,
-                    "object": fact.object,
-                    "score": score,
-                    "confidence": fact.confidence,
-                    "source_id": fact.source_id,
-                })
-
-        results.sort(key=lambda x: x["score"], reverse=True)
-        return results[:limit]
+        facts = db.query(Fact).filter(or_(
+            func.lower(Fact.subject).contains(q),
+            func.lower(Fact.predicate).contains(q),
+            func.lower(Fact.object).contains(q),
+        )).order_by(Fact.confidence.desc()).limit(limit).all()
+    return [{"subject": f.subject, "predicate": f.predicate, "object": f.object,
+             "confidence": f.confidence, "source_id": f.source_id} for f in facts]

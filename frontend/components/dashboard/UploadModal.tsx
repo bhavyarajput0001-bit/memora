@@ -53,25 +53,21 @@ export default function UploadModal({ isOpen, type, onClose, onUploadComplete }:
     
     setState(prev => ({ ...prev, uploading: true, error: null }));
     
-    try {
-      const promises = state.files.map(file => 
-        api.ingestFile(file, { type: type || "document" })
-      );
-      
-      const results = await Promise.all(promises);
-      const allSuccess = results.every(r => r.success);
-      
-      if (allSuccess) {
-        setState(prev => ({ ...prev, uploading: false, uploaded: true }));
-        setTimeout(() => {
-          onUploadComplete();
-          onClose();
-        }, 1500);
-      } else {
-        setState(prev => ({ ...prev, uploading: false, error: "Some files failed to upload" }));
-      }
-    } catch (error) {
-      setState(prev => ({ ...prev, uploading: false, error: "Upload failed. Please try again." }));
+    // Sequential: each upload runs extraction on the backend; parallel bursts hit the rate limit.
+    const failures: string[] = [];
+    for (const file of state.files) {
+      const res = await api.ingestFile(file);
+      if (!res.success) failures.push(`${file.name}: ${res.error || "upload failed"}`);
+    }
+
+    if (failures.length === 0) {
+      setState(prev => ({ ...prev, uploading: false, uploaded: true }));
+      setTimeout(() => {
+        onUploadComplete();
+        onClose();
+      }, 1500);
+    } else {
+      setState(prev => ({ ...prev, uploading: false, error: failures.join("\n") }));
     }
   };
 

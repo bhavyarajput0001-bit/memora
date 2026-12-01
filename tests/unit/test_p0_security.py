@@ -46,11 +46,11 @@ def test_health_is_public(client):
 
 @pytest.mark.parametrize("headers", [{}, {"X-API-Key": "wrong"}, {"X-API-Key": ""}])
 def test_api_rejects_missing_or_bad_key(client, headers):
-    assert client.get("/api/v1/memory/", headers=headers).status_code == 401
+    assert client.get("/api/v1/memory", headers=headers).status_code == 401
 
 
 def test_api_accepts_valid_key(client, auth):
-    r = client.get("/api/v1/memory/", headers=auth)
+    r = client.get("/api/v1/memory", headers=auth)
     assert r.status_code == 200
     assert "total_documents" in r.json()
 
@@ -72,20 +72,20 @@ def test_every_api_route_is_protected(client):
 def test_fails_closed_when_key_unset(client, monkeypatch):
     from backend import security
     monkeypatch.setattr(security, "API_KEY", "")
-    assert client.get("/api/v1/memory/", headers={"X-API-Key": "anything"}).status_code == 503
+    assert client.get("/api/v1/memory", headers={"X-API-Key": "anything"}).status_code == 503
 
 
 def test_auth_disabled_allows_local_dev(client, monkeypatch):
     from backend import security
     monkeypatch.setattr(security, "AUTH_DISABLED", True)
-    assert client.get("/api/v1/memory/").status_code == 200
+    assert client.get("/api/v1/memory").status_code == 200
 
 
 # --- CORS ------------------------------------------------------------------
 def test_cors_allows_only_listed_origins(client):
-    ok = client.options("/api/v1/memory/", headers={
+    ok = client.options("/api/v1/memory", headers={
         "Origin": "https://memora.bar", "Access-Control-Request-Method": "GET"})
-    bad = client.options("/api/v1/memory/", headers={
+    bad = client.options("/api/v1/memory", headers={
         "Origin": "https://evil.example", "Access-Control-Request-Method": "GET"})
     assert ok.headers.get("access-control-allow-origin") == "https://memora.bar"
     assert "access-control-allow-origin" not in bad.headers
@@ -133,7 +133,7 @@ def test_query_route_passes_text_through_unescaped(client, auth, monkeypatch):
 
     monkeypatch.setattr(query_service, "query", fake_query)
     q = "What's the budget (in $) for R&D?"
-    r = client.post("/api/v1/query/", json={"query": q}, headers=auth)
+    r = client.post("/api/v1/query", json={"query": q}, headers=auth)
     assert r.status_code == 200
     assert seen["text"] == q
 
@@ -144,7 +144,7 @@ def test_query_service_rejects_empty_without_llm():
 
 
 def test_query_route_empty_is_400(client, auth):
-    r = client.post("/api/v1/query/", json={"query": "  "}, headers=auth)
+    r = client.post("/api/v1/query", json={"query": "  "}, headers=auth)
     assert r.status_code == 400
 
 
@@ -172,7 +172,7 @@ def test_query_route_returns_429(client, auth, monkeypatch):
     from backend.services import query as query_service
     monkeypatch.setattr(security, "RATE_LIMIT_MAX", 2)
     monkeypatch.setattr(query_service, "query", lambda t, u=None: {"status": "ok"})
-    codes = [client.post("/api/v1/query/", json={"query": "hi"}, headers=auth).status_code for _ in range(3)]
+    codes = [client.post("/api/v1/query", json={"query": "hi"}, headers=auth).status_code for _ in range(3)]
     assert codes == [200, 200, 429]
 
 
@@ -181,8 +181,8 @@ def test_client_id_ignores_forwarded_for_by_default(client, auth, monkeypatch):
     from backend.services import query as query_service
     monkeypatch.setattr(security, "RATE_LIMIT_MAX", 1)
     monkeypatch.setattr(query_service, "query", lambda t, u=None: {"status": "ok"})
-    first = client.post("/api/v1/query/", json={"query": "hi"}, headers={**auth, "X-Forwarded-For": "1.1.1.1"})
-    spoofed = client.post("/api/v1/query/", json={"query": "hi"}, headers={**auth, "X-Forwarded-For": "2.2.2.2"})
+    first = client.post("/api/v1/query", json={"query": "hi"}, headers={**auth, "X-Forwarded-For": "1.1.1.1"})
+    spoofed = client.post("/api/v1/query", json={"query": "hi"}, headers={**auth, "X-Forwarded-For": "2.2.2.2"})
     assert (first.status_code, spoofed.status_code) == (200, 429)
 
 

@@ -69,3 +69,36 @@ def safe_json_default(obj):
     if isinstance(obj, set):
         return list(obj)
     return str(obj)
+
+_LEADING_ARTICLE = re.compile(r"^(the|a|an)\s+", re.IGNORECASE)
+
+
+def normalize_name(name: str) -> str:
+    """Canonical key for entity matching: case/whitespace/article-insensitive."""
+    if not name:
+        return ""
+    key = normalize_whitespace(str(name)).lower().strip(" .,:;'\"")
+    return _LEADING_ARTICLE.sub("", key)
+
+
+def parse_iso(value) -> Optional[datetime]:
+    """Parse an ISO-8601 string (accepts trailing Z) or pass a datetime through."""
+    if isinstance(value, datetime):
+        return value
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def normalize_value(value) -> str:
+    """Comparable form of a fact object: dates become YYYY-MM-DD, text is case/space-folded."""
+    if value is None:
+        return ""
+    text = normalize_whitespace(str(value))
+    dt = parse_iso(text) or parse_date_flexible(text)
+    if dt:
+        return dt.date().isoformat()
+    return text.lower().strip(" .")

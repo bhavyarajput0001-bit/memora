@@ -1,96 +1,24 @@
-"""MEMORA sources API route."""
-from fastapi import APIRouter, HTTPException
+"""MEMORA sources API (alias of documents, kept for the frontend's Sources page)."""
 from typing import Optional
 
-from backend.db import get_session
-from backend.models import Document, Chunk
+from fastapi import APIRouter, Query
+
+from backend.api.routes.documents import get_document_chunks, get_document_detail, list_documents_data
 
 router = APIRouter(prefix="/api/v1/sources", tags=["sources"])
 
 
-@router.get("/")
-async def get_sources(limit: int = 20):
-    """List all sources."""
-    with get_session() as db:
-        docs = (
-            db.query(Document)
-            .order_by(Document.upload_time.desc())
-            .limit(limit)
-            .all()
-        )
-        return {
-            "sources": [
-                {
-                    "id": d.id,
-                    "filename": d.filename,
-                    "source_type": d.source_type,
-                    "title": d.title,
-                    "page_count": d.page_count,
-                    "upload_time": d.upload_time.isoformat(),
-                }
-                for d in docs
-            ],
-            "count": len(docs),
-        }
+@router.get("")
+def get_sources(limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), source_type: Optional[str] = None):
+    data = list_documents_data(source_type, limit, offset)
+    return {"sources": data["documents"], "count": data["count"], "total": data["total"]}
 
 
 @router.get("/{doc_id}")
-async def get_source_details(doc_id: str):
-    """Get detailed information about a source."""
-    with get_session() as db:
-        doc = db.query(Document).filter(Document.id == doc_id).first()
-        if not doc:
-            raise HTTPException(status_code=404, detail="Source not found")
-        
-        chunks = db.query(Chunk).filter(Chunk.document_id == doc_id).all()
-        
-        return {
-            "id": doc.id,
-            "filename": doc.filename,
-            "source_type": doc.source_type,
-            "title": doc.title,
-            "page_count": doc.page_count,
-            "upload_time": doc.upload_time.isoformat(),
-            "extraction_method": doc.extraction_method,
-            "file_hash": doc.file_hash,
-            "chunks": [
-                {
-                    "id": c.id,
-                    "page": c.page,
-                    "section": c.section,
-                    "position": c.position,
-                    "text": c.text,
-                }
-                for c in chunks
-            ],
-            "chunk_count": len(chunks),
-        }
+def get_source_details(doc_id: str):
+    return get_document_detail(doc_id, chunk_limit=200)
 
 
 @router.get("/{doc_id}/chunks")
-async def get_source_chunks(doc_id: str, page: Optional[int] = None):
-    """Get chunks for a source."""
-    with get_session() as db:
-        doc = db.query(Document).filter(Document.id == doc_id).first()
-        if not doc:
-            raise HTTPException(status_code=404, detail="Source not found")
-        
-        q = db.query(Chunk).filter(Chunk.document_id == doc_id)
-        if page is not None:
-            q = q.filter(Chunk.page == page)
-        chunks = q.all()
-        return {
-            "source_id": doc_id,
-            "source_type": doc.source_type,
-            "chunks": [
-                {
-                    "id": c.id,
-                    "page": c.page,
-                    "section": c.section,
-                    "position": c.position,
-                    "text": c.text,
-                }
-                for c in chunks
-            ],
-            "count": len(chunks),
-        }
+def get_source_chunks(doc_id: str, page: Optional[int] = None):
+    return get_document_chunks(doc_id, page=page, limit=1000)

@@ -128,3 +128,19 @@ FastAPI backend (never deployed)
 - **Frontend:** single proxy route, generated types, real Ask wiring, no mocks.
 
 Suggested sequence: (1) revoke key + delete dead config → (2) fix deps so backend boots → (3) P1 ingest/conflict bugs with integration tests → (4) Postgres/pgvector + deploy backend → (5) frontend proxy + Ask wiring → (6) perf items.
+
+---
+
+## Progress
+
+**P0 — done** (PR #1, `fix/p0-security`): items 1–7, plus deps/boot fixes 26–28, 31.
+
+**P1/P2 core pipeline — done** (`fix/core-pipeline`):
+- Ingest: server-side IDs (8), hash dedupe before saving the file (9), file removed if persist fails (10), relationships persisted (15), cross-document entity upsert by normalized name/alias (16), whole-document batched extraction (18), configured models instead of `"auto"` (19), `.docx`/`.gif` still allowlisted without parsers (24 — open).
+- Conflicts rewritten: correct pairs, server IDs, single-valued predicates only, date/text normalization, auto-run on ingest, two-query listing, resolve marks winner/loser (11–13). Rahul hack and prompt typos gone (23).
+- Timeline reads `Event` (14); graph built from relationships + linking facts (17); entity resolution really merges (16); document counts via `document_entities` (25).
+- Retrieval: one in-memory index, persisted embeddings with backfill, matrix cosine, TF-IDF fit once per corpus version, RRF fusion, no LLM rerank, cache keyed by index version (20, 22, 36–41). Fact lookup via entities named in the question (21). One LLM answer call, extractive fallback when the LLM is down (42).
+- Routes: blocking handlers are sync (threadpool) (34); N+1s removed and limits capped (40, 43, 44); upload size checked while reading (46); embeddings default to API backend when configured (45).
+- Frontend: single streaming proxy `app/api/[...path]` replaces all mock routes (48, 55); typed client surfaces errors (49, 50); Ask page wired to `/api/v1/query` (47); dashboard is one call (51); graph demo fallback removed (52 — Actions page still mock); CSP tightened (33); calendar CRUD backed by `/api/v1/events`.
+
+**Still open:** 29–30 (Postgres/pgvector + Alembic), 35 (background ingest jobs), 52 (Actions page), 53 (`ignoreBuildErrors`), 54, 56, P3 hygiene, connector "ingest" only counts items.

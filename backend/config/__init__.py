@@ -66,7 +66,7 @@ for d in (DATA_DIR, UPLOAD_DIR, DEMO_DIR):
 
 # Embeddings (also read by backend.config.embeddings)
 EMBEDDING_MODEL = os.environ.get("MEMORA_EMBEDDING_MODEL", "all-MiniLM-L6-v2")
-EMBEDDING_BACKEND = os.environ.get("MEMORA_EMBEDDING_BACKEND", "local").lower()
+EMBEDDING_BACKEND = os.environ.get("MEMORA_EMBEDDING_BACKEND", "auto").lower()
 EMBEDDING_BATCH_SIZE = int(os.environ.get("MEMORA_EMBEDDING_BATCH_SIZE", "32"))
 EMBEDDING_MAX_LENGTH = int(os.environ.get("MEMORA_EMBEDDING_MAX_LENGTH", "256"))
 EMBEDDING_DIM = int(os.environ.get("MEMORA_EMBEDDING_DIM", "384"))

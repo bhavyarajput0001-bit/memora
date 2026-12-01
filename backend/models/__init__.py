@@ -44,7 +44,7 @@ class Chunk(Base):
     __tablename__ = "chunks"
 
     id = Column(String, primary_key=True)
-    document_id = Column(String, ForeignKey("documents.id"), nullable=False)
+    document_id = Column(String, ForeignKey("documents.id"), nullable=False, index=True)
     page = Column(Integer)
     section = Column(String)
     position = Column(Integer)
@@ -68,6 +68,18 @@ class Entity(Base):
 
     __table_args__ = (
         Index("ix_entities_name_type", "canonical_name", "entity_type"),
+    )
+
+
+class DocumentEntity(Base):
+    """Which entities a document mentions (many-to-many)."""
+    __tablename__ = "document_entities"
+
+    document_id = Column(String, ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True)
+    entity_id = Column(String, ForeignKey("entities.id", ondelete="CASCADE"), primary_key=True)
+
+    __table_args__ = (
+        Index("ix_document_entities_entity", "entity_id"),
     )
 
 
@@ -115,6 +127,11 @@ class Relationship(Base):
     confidence = Column(Float, default=0.8)
     created_at = Column(DateTime, default=utcnow)
 
+    __table_args__ = (
+        Index("ix_relationships_subject", "subject_entity_id"),
+        Index("ix_relationships_object", "object_entity_id"),
+    )
+
 
 class Event(Base):
     """A temporal event with participants and context."""
@@ -133,6 +150,10 @@ class Event(Base):
     confidence = Column(Float, default=0.8)
     created_at = Column(DateTime, default=utcnow)
 
+    __table_args__ = (
+        Index("ix_events_start", "start_at"),
+    )
+
 
 class Conflict(Base):
     """A detected conflict between two or more facts."""
@@ -146,6 +167,11 @@ class Conflict(Base):
     explanation = Column(Text)
     status = Column(String, default="unresolved")  # unresolved, acknowledged, resolved
     created_at = Column(DateTime, default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("fact_a_id", "fact_b_id", name="uq_conflict_pair"),
+        Index("ix_conflicts_status", "status"),
+    )
 
 
 class Action(Base):

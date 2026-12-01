@@ -1,341 +1,269 @@
-"""
-Optimized hybrid retrieval for MEMORA — uses in-memory embedding cache.
+"""MEMORA hybrid retrieval: dense vectors + TF-IDF keywords, fused by reciprocal rank.
 
-Performance: ~100ms queries vs ~12s before (100x faster)
+One in-process index holds every chunk. It loads once (backfilling missing
+embeddings into the DB), grows incrementally on ingest, and bumps `version` on
+every change so result caches can never go stale. Dense search is a single
+matrix multiply; the TF-IDF matrix is refit only when the corpus changes.
 """
-import json
 import logging
-from datetime import datetime
+import threading
+from collections import OrderedDict
 from typing import Optional
 
 import numpy as np
-from sqlalchemy import text
 
-from backend.config.embeddings import EMBEDDING_DIM, EMBEDDING_MAX_LENGTH
 from backend.db import get_session
-from backend.llm import chat
-from backend.models import Document, Chunk, Entity
-from backend.services.embeddings import encode_batch, encode_single
-from backend.services.embedding_cache import (
-    get_embedding_cache,
-    get_chunk_text_cache,
-    cache_embeddings,
-    add_chunk_embedding,
-    get_cached_query,
-    cache_query,
-    cosine_similarity_search,
-)
+from backend.models import Chunk, Document, Entity
+from backend.utils import normalize_name
 
 logger = logging.getLogger(__name__)
 
-# Min cosine similarity for embedding matches
-EMB_MIN_SCORE = 0.25
-# Min TF-IDF score
-TFIDF_MIN_SCORE = 0.05
-# Candidates to pass to LLM reranker
-RERANK_CANDIDATES = 15
-# Final result limit
-FINAL_LIMIT = 10
-
-# Track if cache is initialized
-_cache_initialized = False
+RRF_K = 60
+DENSE_MIN_SCORE = 0.2
+SPARSE_MIN_SCORE = 0.02
+CACHE_SIZE = 256
+SNIPPET_CHARS = 1500
 
 
-def _ensure_cache() -> bool:
-    """Ensure embedding cache is loaded. Returns True if successful."""
-    global _cache_initialized
-    if _cache_initialized:
-        return True
-    try:
-        count = cache_embeddings()
-        _cache_initialized = count > 0
-        logger.info(f"Embedding cache: {count} chunks cached")
-    except Exception as e:
-        logger.warning(f"Failed to initialize embedding cache: {e}")
-        _cache_initialized = False
-    return _cache_initialized
+class SearchIndex:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.loaded = False
+        self.version = 0
+        self._rows: list[dict] = []
+        self._vectors: Optional[np.ndarray] = None
+        self._tfidf = None
+        self._tfidf_matrix = None
+        self._tfidf_version = -1
+        self._entities: list[tuple[str, str]] = []
+        self._entities_version = -1
+        self._cache: OrderedDict = OrderedDict()
 
+    # -- lifecycle ----------------------------------------------------------
+    def invalidate(self) -> None:
+        with self._lock:
+            self.loaded = False
+            self._bump()
 
-def hybrid_search(
-    query: str,
-    limit: int = 10,
-    source_type: Optional[str] = None,
-    entity_name: Optional[str] = None,
-    date_from: Optional[datetime] = None,
-    date_to: Optional[datetime] = None,
-) -> list[dict]:
-    """Execute hybrid retrieval with cached embeddings."""
-    # Check query cache first
-    cached = get_cached_query(query)
-    if cached:
-        logger.info(f"Cache hit for query: {query[:50]}...")
-        return cached
-    
-    results: list[dict] = []
-    seen_ids: set[str] = set()
+    def _bump(self) -> None:
+        self.version += 1
+        self._cache.clear()
 
-    def add(r: dict):
-        rid = r.get("id") or r.get("document_id") or r.get("entity_id")
-        if rid and rid in seen_ids:
+    def ensure_loaded(self) -> None:
+        if self.loaded:
             return
-        if rid:
-            seen_ids.add(rid)
-        results.append(r)
+        with self._lock:
+            if not self.loaded:
+                self._load()
 
-    # 1. Fast cached embedding search
-    if _ensure_cache():
-        emb_results = _cached_embedding_search(query, limit=RERANK_CANDIDATES)
-        for r in emb_results:
-            add({**r, "source": "embedding", "final_score": r["score"]})
-
-    # 2. TF-IDF keyword search (complementary)
-    if len(results) < RERANK_CANDIDATES:
-        tfidf_results = _tfidf_search(query, limit=RERANK_CANDIDATES)
-        for r in tfidf_results:
-            add({**r, "source": "tfidf", "final_score": r["score"]})
-
-    # 3. Entity exact match
-    if entity_name:
-        ent_results = _entity_match(entity_name)
-        for r in ent_results:
-            add({
-                "type": "entity",
-                "id": r["id"],
-                "entity_id": r["id"],
-                "name": r["name"],
-                "entity_type": r["entity_type"],
-                "score": 0.95,
-                "source": "entity",
-                "final_score": 0.95,
-                "aliases": r.get("aliases", []),
-                "confidence": r.get("confidence", 0.5),
-            })
-
-    # 4. Lightweight LLM rerank (skip if we have enough good results)
-    if len(results) > 3 and len(results) <= RERANK_CANDIDATES:
-        results = _rerank_with_llm(query, results)
-
-    # Apply metadata filters
-    if source_type:
-        results = [r for r in results if r.get("source_type") == source_type]
-
-    if date_from or date_to:
-        filtered = []
-        for r in results:
-            dt_str = r.get("effective_at") or r.get("observed_at")
-            if not dt_str:
-                filtered.append(r)
-                continue
-            try:
-                dt = datetime.fromisoformat(dt_str.replace("Z", "+00:00"))
-                if date_from and dt.date() < date_from.date():
-                    continue
-                if date_to and dt.date() > date_to.date():
-                    continue
-            except ValueError:
-                pass
-            filtered.append(r)
-        results = filtered
-
-    # Cache the result
-    cache_query(query, results[:limit])
-    
-    return results[:limit]
-
-
-# ---------------------------------------------------------------------------
-# Cached embedding search (uses in-memory cache)
-# ---------------------------------------------------------------------------
-def _cached_embedding_search(query: str, limit: int = 20) -> list[dict]:
-    """Fast embedding search using cached vectors."""
-    try:
-        # Get query embedding
-        query_vec = encode_single(query)
-        
-        # Fast in-memory cosine similarity
-        scored_chunks = cosine_similarity_search(query_vec, top_k=limit * 2)
-        
-        # Build doc map for metadata
-        doc_map = _get_doc_map()
-        text_cache = get_chunk_text_cache()
-        
-        results = []
-        for chunk_id, score in scored_chunks:
-            # Get chunk data from DB
-            with get_session() as db:
-                chunk = db.query(Chunk).filter(Chunk.id == chunk_id).first()
-                if not chunk:
-                    continue
-                
-                doc = doc_map.get(chunk.document_id)
-                meta = chunk.metadata_json or {}
-                results.append({
-                    "type": "chunk",
-                    "id": chunk.id,
-                    "document_id": chunk.document_id,
-                    "score": float(score),
-                    "text": text_cache.get(chunk_id, chunk.text)[:500],
-                    "page": chunk.page,
-                    "section": chunk.section,
-                    "filename": doc.filename if doc else None,
-                    "source_type": doc.source_type if doc else None,
-                    "observed_at": meta.get("observed_at"),
-                    "effective_at": meta.get("effective_at"),
-                })
-        
-        return results[:limit]
-        
-    except Exception as e:
-        logger.warning("Cached embedding search failed: %s", e)
-        return []
-
-
-# ---------------------------------------------------------------------------
-# TF-IDF search (unchanged but only runs if needed)
-# ---------------------------------------------------------------------------
-def _tfidf_search(query: str, limit: int = 20) -> list[dict]:
-    """TF-IDF keyword search over chunks."""
-    try:
-        from sklearn.feature_extraction.text import TfidfVectorizer
-        from sklearn.metrics.pairwise import cosine_similarity as sk_cosine
-
+    def _load(self) -> None:
         with get_session() as db:
-            chunks = db.query(Chunk).all()
-            if not chunks:
-                return []
-
-            doc_map = {c.document_id: c.document for c in chunks}
-            corpus = [c.text[:EMBEDDING_MAX_LENGTH] for c in chunks]
-
-            vectorizer = TfidfVectorizer(max_features=1000, stop_words="english")
-            try:
-                matrix = vectorizer.fit_transform([query] + corpus)
-            except Exception:
-                return []
-
-            sims = sk_cosine(matrix[0:1], matrix[1:]).flatten()
-
-            results = []
-            for idx, score in enumerate(sims):
-                s = float(score)
-                if s < TFIDF_MIN_SCORE:
-                    continue
-                chunk = chunks[idx]
-                doc = doc_map.get(chunk.document_id)
-                results.append({
-                    "type": "chunk",
-                    "id": chunk.id,
-                    "document_id": chunk.document_id,
-                    "score": s,
-                    "text": chunk.text[:500],
-                    "page": chunk.page,
-                    "section": chunk.section,
-                    "filename": doc.filename if doc else None,
-                    "source_type": doc.source_type if doc else None,
-                })
-
-            results.sort(key=lambda x: x["score"], reverse=True)
-            return results[:limit]
-
-    except Exception as e:
-        logger.warning("TF-IDF search failed: %s", e)
-        return []
-
-
-# ---------------------------------------------------------------------------
-# Helper functions
-# ---------------------------------------------------------------------------
-def _get_doc_map() -> dict[str, Document]:
-    """Get document map for chunk lookups."""
-    with get_session() as db:
-        docs = db.query(Document).all()
-        return {d.id: d for d in docs}
-
-
-def _entity_match(entity_name: str) -> list[dict]:
-    """Find entities by exact name match."""
-    with get_session() as db:
-        entities = db.query(Entity).filter(
-            Entity.canonical_name.ilike(f"%{entity_name}%")
-        ).all()
-        return [
-            {
-                "id": e.id,
-                "name": e.canonical_name,
-                "entity_type": e.entity_type,
-                "aliases": e.aliases_json,
-                "confidence": e.confidence,
-            }
-            for e in entities
+            rows = (
+                db.query(Chunk.id, Chunk.document_id, Chunk.text, Chunk.page, Chunk.section, Chunk.metadata_json,
+                         Document.filename, Document.source_type)
+                .join(Document, Document.id == Chunk.document_id)
+                .order_by(Chunk.document_id, Chunk.position)
+                .all()
+            )
+        self._rows = [
+            {"id": r.id, "document_id": r.document_id, "text": r.text, "page": r.page, "section": r.section,
+             "filename": r.filename, "source_type": r.source_type,
+             "embedding": (r.metadata_json or {}).get("embedding")}
+            for r in rows
         ]
+        self._vectors = self._build_vectors(self._rows, backfill=True)
+        for row in self._rows:
+            row.pop("embedding", None)
+        self.loaded = True
+        self._bump()
+        logger.info("Search index loaded: %d chunks, dense=%s", len(self._rows), self._vectors is not None)
 
+    def _build_vectors(self, rows: list[dict], backfill: bool) -> Optional[np.ndarray]:
+        from backend.services import embeddings
+        if not rows or not embeddings.available():
+            return None
+        dim = embeddings.dim()
+        missing = [i for i, r in enumerate(rows) if not r.get("embedding") or len(r["embedding"]) != dim]
+        if missing:
+            try:
+                fresh = embeddings.encode_batch([rows[i]["text"] for i in missing])
+            except Exception as e:
+                logger.warning("Embedding %d chunks failed, dense search disabled: %s", len(missing), e)
+                return None
+            for j, i in enumerate(missing):
+                rows[i]["embedding"] = fresh[j].tolist()
+            if backfill:
+                self._persist_embeddings({rows[i]["id"]: rows[i]["embedding"] for i in missing})
+        return np.asarray([r["embedding"] for r in rows], dtype=np.float32)
 
-def _rerank_with_llm(query: str, candidates: list[dict]) -> list[dict]:
-    """Re-rank candidates using LLM (lightweight)."""
-    try:
-        # Only rerank if we have multiple candidates
-        if len(candidates) <= 1:
-            return candidates
-        
-        # Build context for reranking
-        context_lines = []
-        for i, c in enumerate(candidates[:5]):
-            text_preview = c.get("text", "")[:100].replace("\n", " ")
-            context_lines.append(f"{i+1}. [{c.get('score', 0):.3f}] {text_preview}...")
-        
-        prompt = f"""Rank these search results for the query "{query}" by relevance.
-Return ONLY a JSON array of indices in order of relevance (most relevant first).
+    @staticmethod
+    def _persist_embeddings(by_id: dict[str, list]) -> None:
+        with get_session() as db:
+            for chunk in db.query(Chunk).filter(Chunk.id.in_(list(by_id))).all():
+                chunk.metadata_json = {**(chunk.metadata_json or {}), "embedding": [round(float(x), 6) for x in by_id[chunk.id]]}
+            db.commit()
+        logger.info("Backfilled embeddings for %d chunks", len(by_id))
 
-Query: {query}
+    def add_chunks(self, rows: list[dict]) -> None:
+        """Append freshly ingested chunks (called after the ingest transaction commits)."""
+        if not rows:
+            return
+        with self._lock:
+            if not self.loaded:
+                self._load()  # the new rows are already in the DB
+                return
+            rows = [dict(r) for r in rows]
+            dense_active = self._vectors is not None or not self._rows
+            new_vectors = self._build_vectors(rows, backfill=True) if dense_active else None
+            for r in rows:
+                r.pop("embedding", None)
+            if not self._rows:
+                self._vectors = new_vectors
+            elif self._vectors is not None:
+                # Rows and vectors must stay aligned: if the new batch can't be embedded, go keyword-only.
+                self._vectors = np.vstack([self._vectors, new_vectors]) if new_vectors is not None else None
+            self._rows.extend(rows)
+            self._bump()
 
-Results:
-{chr(10).join(context_lines)}
+    # -- search -------------------------------------------------------------
+    def search(self, query: str, limit: int = 8, source_type: Optional[str] = None) -> list[dict]:
+        self.ensure_loaded()
+        key = (query.strip().lower(), limit, source_type, self.version)
+        with self._lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return [dict(r) for r in self._cache[key]]
+            rows, vectors = self._rows, self._vectors
+        if not rows:
+            return []
 
-Return format: [index1, index2, ...]"""
-        
-        response = chat(
-            messages=[
-                {"role": "system", "content": "You are a relevance ranker. Return valid JSON only."},
-                {"role": "user", "content": prompt},
-            ],
-            model="auto",
-            temperature=0.1,
-            max_tokens=100,
-            timeout_s=15,
-        )
-        
-        content = response["choices"][0]["message"]["content"]
+        allowed = None
+        if source_type:
+            allowed = np.array([r["source_type"] == source_type for r in rows])
+            if not allowed.any():
+                return []
+
+        pool = max(limit * 4, 20)
+        dense = self._dense(query, vectors, allowed, pool)
+        sparse = self._sparse(query, rows, allowed, pool)
+
+        fused: dict[int, float] = {}
+        for ranking in (dense, sparse):
+            for rank, (i, _) in enumerate(ranking):
+                fused[i] = fused.get(i, 0.0) + 1.0 / (RRF_K + rank + 1)
+        dense_s, sparse_s = dict(dense), dict(sparse)
+        best = sorted(fused, key=fused.get, reverse=True)[:limit]
+        top = max(fused.values()) if fused else 1.0
+
+        results = []
+        for i in best:
+            r = rows[i]
+            results.append({
+                "type": "chunk",
+                "id": r["id"],
+                "document_id": r["document_id"],
+                "filename": r["filename"],
+                "source_type": r["source_type"],
+                "page": r["page"],
+                "section": r["section"],
+                "text": r["text"][:SNIPPET_CHARS],
+                "score": round(fused[i] / top, 4),
+                "dense_score": round(dense_s[i], 4) if i in dense_s else None,
+                "keyword_score": round(sparse_s[i], 4) if i in sparse_s else None,
+            })
+        with self._lock:
+            self._cache[key] = results
+            while len(self._cache) > CACHE_SIZE:
+                self._cache.popitem(last=False)
+        return [dict(r) for r in results]
+
+    def _dense(self, query: str, vectors, allowed, pool: int) -> list[tuple[int, float]]:
+        if vectors is None:
+            return []
+        from backend.services import embeddings
         try:
-            indices = json.loads(content)
-            if isinstance(indices, list) and all(isinstance(i, int) for i in indices):
-                # Reorder based on LLM ranking
-                ranked = []
-                for i in indices:
-                    if 0 <= i < len(candidates):
-                        ranked.append(candidates[i])
-                return ranked
-        except (json.JSONDecodeError, ValueError):
-            pass
-            
-    except Exception as e:
-        logger.warning("LLM rerank failed: %s", e)
-    
-    # Return original order if reranking fails
-    return candidates
+            q = embeddings.encode_single(query)
+        except Exception as e:
+            logger.warning("Query embedding failed: %s", e)
+            return []
+        sims = vectors @ q
+        if allowed is not None:
+            sims = np.where(allowed, sims, -1.0)
+        return _top(sims, pool, DENSE_MIN_SCORE)
+
+    def _sparse(self, query: str, rows: list[dict], allowed, pool: int) -> list[tuple[int, float]]:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        with self._lock:
+            if self._tfidf_version != self.version or self._tfidf is None:
+                vec = TfidfVectorizer(sublinear_tf=True, ngram_range=(1, 2), stop_words="english",
+                                      max_features=100_000, min_df=1)
+                try:
+                    self._tfidf_matrix = vec.fit_transform([r["text"] for r in rows])
+                    self._tfidf = vec
+                except ValueError:  # empty vocabulary (e.g. only stop words)
+                    self._tfidf, self._tfidf_matrix = None, None
+                self._tfidf_version = self.version
+            vec, matrix = self._tfidf, self._tfidf_matrix
+        if vec is None:
+            return []
+        sims = (matrix @ vec.transform([query]).T).toarray().ravel()
+        if allowed is not None:
+            sims = np.where(allowed, sims, 0.0)
+        return _top(sims, pool, SPARSE_MIN_SCORE)
+
+    # -- entities -----------------------------------------------------------
+    def match_entities(self, text: str) -> list[str]:
+        """Canonical names of known entities (or their aliases) mentioned in `text`."""
+        with self._lock:
+            if self._entities_version != self.version:
+                with get_session() as db:
+                    pairs = []
+                    for e in db.query(Entity.canonical_name, Entity.aliases_json).all():
+                        for name in [e.canonical_name, *(e.aliases_json or [])]:
+                            key = normalize_name(name)
+                            if len(key) >= 3:
+                                pairs.append((key, e.canonical_name))
+                self._entities = sorted(pairs, key=lambda p: -len(p[0]))
+                self._entities_version = self.version
+            entities = self._entities
+        haystack = f" {normalize_name(text)} "
+        seen: list[str] = []
+        for key, canonical in entities:
+            if f" {key} " in haystack and canonical not in seen:
+                seen.append(canonical)
+        return seen
+
+    def stats(self) -> dict:
+        return {
+            "loaded": self.loaded,
+            "chunks": len(self._rows),
+            "dense": self._vectors is not None,
+            "version": self.version,
+            "cached_queries": len(self._cache),
+        }
 
 
-# ---------------------------------------------------------------------------
-# Cache management endpoints (for API)
-# ---------------------------------------------------------------------------
-def get_cache_info() -> dict:
-    """Get cache statistics."""
-    return {
-        "initialized": _cache_initialized,
-        "cached_chunks": len(get_embedding_cache()),
-        "cached_texts": len(get_chunk_text_cache()),
-    }
+def _top(scores: np.ndarray, k: int, min_score: float) -> list[tuple[int, float]]:
+    if scores.size == 0:
+        return []
+    k = min(k, scores.size)
+    idx = np.argpartition(-scores, k - 1)[:k]
+    idx = idx[np.argsort(-scores[idx])]
+    return [(int(i), float(scores[i])) for i in idx if scores[i] >= min_score]
+
+
+index = SearchIndex()
 
 
 def warmup_cache() -> int:
-    """Warm up the embedding cache. Call on startup."""
-    return cache_embeddings()
+    index.ensure_loaded()
+    return index.stats()["chunks"]
+
+
+def hybrid_search(query: str, limit: int = 10, source_type: Optional[str] = None, **_ignored) -> list[dict]:
+    """Backwards-compatible entry point."""
+    return index.search(query, limit=limit, source_type=source_type)
+
+
+def get_cache_info() -> dict:
+    return index.stats()
