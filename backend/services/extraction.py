@@ -1,143 +1,157 @@
-"""MEMORA extraction service — entities, facts, events from parsed documents.
+"""MEMORA extraction — entities, facts, relationships, events via the LLM.
 
-Uses LLM for intelligent extraction with structured JSON output.
-Falls back to rule-based extraction when LLM is unavailable.
+The whole document is processed in chunk batches (not just its head and tail).
+IDs in the model's output are ignored; the server assigns IDs at persist time.
+If the LLM is unreachable, extraction returns empty results and the document is
+still searchable through its chunks.
 """
-import json
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+import os
 
-from backend.utils import generate_id, parse_date_flexible, utcnow
-from backend.llm import chat, LLMError
+from backend.config import LLM_MODEL_FAST
+from backend.llm import LLMError, chat, parse_json_content
 
 logger = logging.getLogger(__name__)
 
+BATCH_CHARS = int(os.environ.get("MEMORA_EXTRACTION_BATCH_CHARS", "6000"))
+MAX_BATCHES = int(os.environ.get("MEMORA_EXTRACTION_MAX_BATCHES", "12"))
 
-EXTRACTION_PROMPT = """You are MEMORA's extraction engine. Extract structured facts, entities, and events from the document text.
+ENTITY_TYPES = {"PERSON", "ORGANIZATION", "PROJECT", "LOCATION", "EVENT", "DATE", "TOPIC", "TASK", "DOCUMENT"}
 
-Document source: {filename} (type: {source_type})
+EXTRACTION_PROMPT = """Extract structured memory from this excerpt of "{filename}" ({source_type}).
 
-DOCUMENT TEXT:
+TEXT:
 {text}
 
-Return ONLY a JSON object with this exact structure (no markdown, no explanation):
+Return ONLY a JSON object:
 {{
-  "entities": [
-    {{"id": "ent_001", "canonical_name": "Name", "entity_type": "PERSON|ORGANIZATION|PROJECT|LOCATION|EVENT|DATE|TOPIC", "aliases": ["alias1"], "sources": ["{filename}"], "confidence": 0.9}}
-  ],
-  "facts": [
-    {{"id": "fact_001", "subject": "Entity", "predicate": "has_deadline", "object": "2026-09-26", "source_location": {{"page": 1, "char_start": 100, "char_end": 110, "snippet": "..."}}, "observed_at": "2026-09-20T00:00:00Z", "effective_at": "2026-09-26T00:00:00Z", "confidence": 0.95, "status": "likely_current", "relationship": null}}
-  ],
-  "relationships": [
-    {{"id": "rel_001", "subject_entity": "Person", "predicate": "works_on", "object_entity": "Project", "source": "{filename}", "confidence": 0.9}}
-  ],
-  "events": [
-    {{"id": "evt_001", "title": "Meeting", "start_at": "2026-09-22T10:00:00Z", "end_at": "2026-09-22T11:00:00Z", "location": "Office", "participants": ["Person1", "Person2"], "description": "Project review", "source_location": {{"page": 1}}, "observed_at": "2026-09-22T10:00:00Z", "confidence": 0.95}}
-  ]
+  "entities": [{{"name": "Project Atlas", "type": "PROJECT", "aliases": ["Atlas"], "confidence": 0.9}}],
+  "facts": [{{"subject": "Project Atlas", "predicate": "has_deadline", "object": "2026-09-26", "snippet": "exact supporting words", "effective_at": "2026-09-26", "confidence": 0.9}}],
+  "relationships": [{{"subject": "Rahul", "predicate": "works_on", "object": "Project Atlas", "confidence": 0.9}}],
+  "events": [{{"title": "Atlas demo", "start_at": "2026-09-26T10:00:00", "end_at": null, "location": null, "participants": ["Rahul"], "description": "..."}}]
 }}
 
 Rules:
-- Create unique IDs (ent_XXX, fact_XXX, rel_XXX, evt_XXX)
-- Entity types must be exactly one of: PERSON, ORGANIZATION, PROJECT, LOCATION, EVENT, DATE, TOPIC
-- Predicate types: has_deadline, has_status, assigned_to, works_on, owns, created, scheduled_for, located_at, has_priority, has_description, has_value, has_date
-- Set observed_at to the document's creation date or today if unknown
-- Set effective_at to when the fact becomes true (for dates/deadlines, use the actual date)
-- Confidence: 0.9+ for explicit statements, 0.7-0.9 for implied, 0.5-0.7 for inferred
-- For source_location, estimate char_start/char_end if possible
-- Only extract facts that are explicitly stated or strongly implied
-- Do NOT invent information not in the document
-"""
+- Entity type is one of: PERSON, ORGANIZATION, PROJECT, LOCATION, EVENT, TOPIC, TASK.
+- Predicates: has_deadline, has_status, assigned_to, works_on, owns, created, scheduled_for, located_at, has_priority, has_description, has_value, has_date, reports_to, member_of.
+- Fact subjects and relationship endpoints must use an entity's "name".
+- Dates as ISO 8601 (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS). Omit fields you cannot determine.
+- "snippet" must be copied verbatim from TEXT.
+- Confidence: 0.9+ explicit, 0.7-0.9 implied. Extract only what the text states. Never invent."""
 
 
-def extract_all(parsed_doc: dict) -> dict:
-    """Extract entities, facts, relationships, and events from a parsed document."""
-    text = parsed_doc.get("full_text", "")
-    filename = parsed_doc.get("filename", "unknown")
-    source_type = parsed_doc.get("source_type", "txt")
-
-    # Truncate very large texts for extraction
-    if len(text) > 8000:
-        text = text[:4000] + "\n...\n" + text[-4000:]
-
-    prompt = EXTRACTION_PROMPT.format(
-        filename=filename,
-        source_type=source_type,
-        text=text,
-    )
-
-    messages = [
-        {"role": "system", "content": "You are a precise information extraction system. Return valid JSON only."},
-        {"role": "user", "content": prompt},
-    ]
-
-    try:
-        result = _extract_with_llm(messages)
-        return result
-    except LLMError as e:
-        logger.warning("LLM extraction failed: %s, using fallback", e)
-        return _extract_fallback(parsed_doc)
-    except Exception as e:
-        logger.warning("Extraction error: %s, using fallback", e)
-        return _extract_fallback(parsed_doc)
+def _batches(chunks: list[dict]) -> list[str]:
+    batches: list[str] = []
+    current = ""
+    for ch in chunks:
+        text = ch.get("text", "")
+        if current and len(current) + len(text) > BATCH_CHARS:
+            batches.append(current)
+            current = ""
+        current = f"{current}\n\n{text}" if current else text
+    if current:
+        batches.append(current)
+    return batches
 
 
-def _extract_with_llm(messages: list[dict]) -> dict:
-    """Call the LLM for extraction."""
-    response = chat(
-        messages=messages,
-        model="auto",
-        temperature=0.1,
-        max_tokens=4000,
-        timeout_s=30,
-    )
-    content = response["choices"][0]["message"]["content"]
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        # Try to find JSON in the response
-        import re
-        match = re.search(r"\{[\s\S]*\}", content)
-        if match:
-            try:
-                return json.loads(match.group(0))
-            except json.JSONDecodeError:
-                pass
-        raise
-
-
-def _extract_fallback(parsed_doc: dict) -> dict:
-    """Rule-based fallback extraction when LLM fails."""
-    text = parsed_doc.get("full_text", "").lower()
-    filename = parsed_doc.get("filename", "unknown")
-
-    entities = []
-    facts = []
-
-    # Simple pattern matching for demonstration
-    # In production, this would use spaCy or similar
-    if "project" in text and ("atlas" in text or "demo" in text):
-        entities.append({
-            "id": generate_id("ent_"),
-            "canonical_name": "Project Atlas",
-            "entity_type": "PROJECT",
-            "aliases": ["Atlas"],
-            "sources": [filename],
-            "confidence": 0.7,
+def _clean(raw) -> dict:
+    """Coerce model output into the expected shape, dropping malformed items."""
+    out = {"entities": [], "facts": [], "relationships": [], "events": []}
+    if not isinstance(raw, dict):
+        return out
+    for e in raw.get("entities") or []:
+        if not isinstance(e, dict):
+            continue
+        name = str(e.get("name") or e.get("canonical_name") or "").strip()
+        if not name:
+            continue
+        etype = str(e.get("type") or e.get("entity_type") or "TOPIC").upper()
+        out["entities"].append({
+            "name": name,
+            "type": etype if etype in ENTITY_TYPES else "TOPIC",
+            "aliases": [str(a).strip() for a in (e.get("aliases") or []) if str(a).strip()],
+            "confidence": _conf(e.get("confidence"), 0.7),
         })
+    for f in raw.get("facts") or []:
+        if isinstance(f, dict) and f.get("subject") and f.get("predicate") and f.get("object") not in (None, ""):
+            out["facts"].append({
+                "subject": str(f["subject"]).strip(),
+                "predicate": str(f["predicate"]).strip().lower(),
+                "object": str(f["object"]).strip(),
+                "snippet": str(f.get("snippet") or (f.get("source_location") or {}).get("snippet") or "")[:500],
+                "observed_at": f.get("observed_at"),
+                "effective_at": f.get("effective_at"),
+                "confidence": _conf(f.get("confidence"), 0.8),
+            })
+    for r in raw.get("relationships") or []:
+        if not isinstance(r, dict):
+            continue
+        subj = r.get("subject") or r.get("subject_entity")
+        obj = r.get("object") or r.get("object_entity")
+        if subj and obj and r.get("predicate"):
+            out["relationships"].append({
+                "subject": str(subj).strip(),
+                "predicate": str(r["predicate"]).strip().lower(),
+                "object": str(obj).strip(),
+                "confidence": _conf(r.get("confidence"), 0.8),
+            })
+    for ev in raw.get("events") or []:
+        if isinstance(ev, dict) and ev.get("title"):
+            out["events"].append({
+                "title": str(ev["title"]).strip()[:300],
+                "start_at": ev.get("start_at"),
+                "end_at": ev.get("end_at"),
+                "location": ev.get("location"),
+                "participants": [str(p) for p in (ev.get("participants") or [])],
+                "description": ev.get("description"),
+                "confidence": _conf(ev.get("confidence"), 0.8),
+            })
+    return out
 
-    return {
-        "entities": entities,
-        "facts": facts,
-        "relationships": [],
-        "events": [],
-    }
+
+def _conf(value, default: float) -> float:
+    try:
+        return max(0.0, min(1.0, float(value)))
+    except (TypeError, ValueError):
+        return default
 
 
-def extract_facts_prompt(text: str, filename: str) -> str:
-    """Build the extraction prompt for a specific chunk."""
-    return EXTRACTION_PROMPT.format(
-        filename=filename,
-        source_type="chunk",
-        text=text[:3000],
-    )
+def extract_document(parsed_doc: dict, chunks: list[dict]) -> dict:
+    """Extract from every chunk batch and merge. Stops early if the LLM is down."""
+    merged = {"entities": [], "facts": [], "relationships": [], "events": [], "batches": 0, "errors": []}
+    batches = _batches(chunks)
+    if len(batches) > MAX_BATCHES:
+        logger.warning("%s: %d extraction batches, processing first %d", parsed_doc.get("filename"), len(batches), MAX_BATCHES)
+        merged["errors"].append(f"truncated to {MAX_BATCHES} batches")
+        batches = batches[:MAX_BATCHES]
+
+    for text in batches:
+        prompt = EXTRACTION_PROMPT.format(
+            filename=parsed_doc.get("filename", "unknown"),
+            source_type=parsed_doc.get("source_type", "txt"),
+            text=text,
+        )
+        try:
+            response = chat(
+                messages=[
+                    {"role": "system", "content": "You are a precise information extraction system. Return valid JSON only."},
+                    {"role": "user", "content": prompt},
+                ],
+                model=LLM_MODEL_FAST,
+                temperature=0.0,
+                max_tokens=3000,
+                timeout_s=60,
+            )
+            result = _clean(parse_json_content(response["choices"][0]["message"]["content"]))
+        except LLMError as e:
+            logger.warning("Extraction stopped for %s: %s", parsed_doc.get("filename"), e)
+            merged["errors"].append(str(e))
+            break
+        except (KeyError, IndexError, TypeError) as e:
+            logger.warning("Malformed extraction response: %s", e)
+            merged["errors"].append("malformed response")
+            continue
+        merged["batches"] += 1
+        for key in ("entities", "facts", "relationships", "events"):
+            merged[key].extend(result[key])
+    return merged

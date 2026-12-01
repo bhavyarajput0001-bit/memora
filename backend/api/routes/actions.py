@@ -15,7 +15,7 @@ class ProposeActionRequest(BaseModel):
 
 
 @router.post("/propose")
-async def propose(request: ProposeActionRequest):
+def propose(request: ProposeActionRequest):
     """Propose a new action."""
     action = action_service.propose_action(
         action_type=request.type,
@@ -26,21 +26,27 @@ async def propose(request: ProposeActionRequest):
 
 
 @router.post("/{action_id}/approve")
-async def approve(action_id: str):
+def approve(action_id: str):
     """Approve an action."""
-    action = action_service.approve_action(action_id)
+    try:
+        action = action_service.approve_action(action_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     return {"success": True, "action": action}
 
 
 @router.post("/{action_id}/execute")
-async def execute(action_id: str):
+def execute(action_id: str):
     """Execute an approved action."""
-    action = action_service.execute_action(action_id)
+    try:
+        action = action_service.execute_action(action_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return {"success": True, "action": action}
 
 
-@router.get("/")
-async def list_actions(status: Optional[str] = None):
+@router.get("")
+def list_actions(status: Optional[str] = None):
     """List actions."""
     actions_list = action_service.get_actions(status=status)
     return {"actions": actions_list, "count": len(actions_list)}

@@ -467,4 +467,6 @@ async def seed_demo_data():
             db.add(evt)
         
         db.commit()
+        from backend.services import retrieval
+        retrieval.index.invalidate()
         print(f"Demo data seeded: {len(data['documents'])} docs, {len(data['entities'])} entities, {len(data['facts'])} facts, {len(data['events'])} events")

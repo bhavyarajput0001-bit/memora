@@ -1,226 +1,247 @@
-// MEMORA Frontend API Client
-// Provides types and async API methods for development and Vercel SSR build.
+// MEMORA frontend API client.
 //
-// The frontend ships its own lightweight API layer so the Vercel deployment
-// is self-contained. When paired with a live Render backend, set
-// NEXT_PUBLIC_API_BASE_URL and the same methods (or a real client) should be used.
+// Every call goes to same-origin `/api/...`, which app/api/[...path]/route.ts proxies
+// to the FastAPI backend (adding the server-only API key). Methods never throw: they
+// resolve to { success, data, error, status } so pages can show real error states.
 
 // ---------------------------------------------------------------------------
-// Types
+// Types (mirror backend responses)
 // ---------------------------------------------------------------------------
+export interface FactSide {
+  id?: string;
+  value?: string;
+  object?: string;
+  source?: string;
+  source_id?: string;
+  date?: string | null;
+  observed_at?: string | null;
+  confidence?: number;
+  snippet?: string | null;
+}
+
 export interface Conflict {
   id: string;
-  type: string;
-  description: string;
-  severity: 'low' | 'medium' | 'high';
-  detectedAt: string; // ISO timestamp
-  resolvedAt?: string;
-  entitiesInvolved: string[];
-  // Extended fields for UI display
   subject?: string;
   predicate?: string;
   value_a?: string;
   value_b?: string;
-  fact_a?: { value?: string; source?: string; date?: string };
-  fact_b?: { value?: string; source?: string; date?: string };
+  fact_a: FactSide;
+  fact_b: FactSide;
   resolution?: string;
+  explanation?: string;
+  status?: string;
+  severity?: 'low' | 'medium' | 'high';
+  created_at?: string | null;
 }
 
 export interface MemoryFact {
   id: string;
   content: string;
+  subject: string;
+  predicate: string;
+  object: string;
   sourceId: string;
-  confidence: number; // 0 - 1
-  timestamp: string; // ISO timestamp
-  entities: string[];
-  categories?: string[];
-  // Extended fields for UI display
-  subject?: string;
-  predicate?: string;
-  object?: string;
+  source_id: string;
+  confidence: number;
   status?: string;
-  observed_at?: string;
+  conflict_state?: string;
+  observed_at: string | null;
+  effective_at?: string | null;
+  timestamp?: string | null;
+  entities: string[];
 }
 
 export interface Source {
   id: string;
-  type: 'pdf' | 'image' | 'email' | 'calendar' | 'note' | 'web' | 'other';
-  name: string;
-  filename?: string;
-  url?: string;
-  uploadedAt: string; // ISO timestamp
-  processed: boolean;
-  chunkCount?: number;
+  filename: string;
+  title: string;
+  source_type: string;
+  page_count?: number;
+  upload_time: string;
+  chunk_count?: number;
+  fact_count?: number;
+  entity_count?: number;
 }
 
 export interface CalendarEvent {
   id: string;
   title: string;
   date: string;
-  time?: string;
+  time?: string | null;
   startTime?: string;
   endTime?: string;
-  location?: string;
-  description?: string;
+  start_at: string;
+  end_at?: string | null;
+  location?: string | null;
+  description?: string | null;
+  participants?: string[];
+  source?: string;
+  filename?: string;
+  type?: string;
   color?: string;
 }
 
+export type TimelineEvent = CalendarEvent;
+
+export interface Entity {
+  id: string;
+  name: string;
+  type: string;
+  aliases: string[];
+  sources: string[];
+  confidence: number;
+}
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  type: string;
+  confidence?: number;
+  degree?: number;
+}
+
+export interface GraphLink {
+  source: string;
+  target: string;
+  type: string;
+}
+
+export interface QuerySource {
+  tag: string;
+  id: string;
+  chunk_id: string;
+  filename: string;
+  page?: number | null;
+  snippet: string;
+  score: number;
+}
+
+export interface QueryResult {
+  request_id: string;
+  query: string;
+  intent: string;
+  answer: string;
+  confidence: number;
+  status: 'answered' | 'conflicting' | 'insufficient_evidence' | 'extractive' | 'rejected';
+  entities: string[];
+  sources: QuerySource[];
+  facts: Array<Omit<MemoryFact, 'content' | 'sourceId' | 'entities'> & { filename?: string; snippet?: string }>;
+  conflicts: Conflict[];
+  suggested_actions: Array<{ type: string; description: string }>;
+  retrieval_duration_ms: number;
+  cached: boolean;
+}
+
+export interface MemoryStats {
+  total_documents: number;
+  total_entities: number;
+  total_facts: number;
+  total_events: number;
+  total_relationships: number;
+  unresolved_conflicts: number;
+  recent_facts: MemoryFact[];
+}
+
+export interface IngestResult {
+  success: boolean;
+  duplicate: boolean;
+  document_id: string;
+  filename?: string;
+  chunks_created?: number;
+  entities_found?: number;
+  facts_extracted?: number;
+  events_extracted?: number;
+  conflicts_detected?: number;
+  extraction_errors?: string[];
+  message?: string;
+}
+
+export interface ApiResult<T> {
+  success: boolean;
+  data: T;
+  error?: string;
+  status?: number;
+}
+
 // ---------------------------------------------------------------------------
-// Helpers
+// Transport
 // ---------------------------------------------------------------------------
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || '';
-
-function buildUrl(path: string): string {
-  return API_BASE ? `${API_BASE}${path}` : `/api${path}`;
+function errorMessage(body: any, status: number): string {
+  const detail = body?.detail ?? body?.error;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) return detail.map((d: any) => d?.msg).filter(Boolean).join('; ') || `HTTP ${status}`;
+  return `HTTP ${status}`;
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<{ success: boolean; data: T; error?: string }> {
+async function call<T>(path: string, init: RequestInit = {}): Promise<ApiResult<T>> {
   try {
-    const res = await fetch(buildUrl(path), {
-      headers: { 'Content-Type': 'application/json', ...options.headers },
-      ...options,
+    const isForm = typeof FormData !== 'undefined' && init.body instanceof FormData;
+    const res = await fetch(`/api${path}`, {
+      ...init,
+      headers: isForm || !init.body ? init.headers : { 'Content-Type': 'application/json', ...init.headers },
     });
+    const body = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const error = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-      throw new Error(error.error || `HTTP ${res.status}`);
+      return { success: false, data: {} as T, error: errorMessage(body, res.status), status: res.status };
     }
-    const json = await res.json();
-    return { success: true, data: json } as { success: boolean; data: T };
+    return { success: true, data: body as T, status: res.status };
   } catch (error: any) {
-    // Graceful fallback during static generation / SSR — return empty results
-    return { success: false, error: error?.message || 'Network error', data: {} as T };
+    return { success: false, data: {} as T, error: error?.message || 'Network error' };
   }
 }
 
-async function requestPost<T>(path: string, body: any): Promise<{ success: boolean; data: T; error?: string }> {
-  try {
-    const res = await fetch(buildUrl(path), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const error = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-      throw new Error(error.error || `HTTP ${res.status}`);
-    }
-    const json = await res.json();
-    return { success: true, data: json } as { success: boolean; data: T };
-  } catch (error: any) {
-    return { success: false, error: error?.message || 'Network error', data: {} as T };
-  }
-}
-
-async function requestPut<T>(path: string, body: any): Promise<{ success: boolean; data: T; error?: string }> {
-  try {
-    const res = await fetch(buildUrl(path), {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const error = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-      throw new Error(error.error || `HTTP ${res.status}`);
-    }
-    const json = await res.json();
-    return { success: true, data: json } as { success: boolean; data: T };
-  } catch (error: any) {
-    return { success: false, error: error?.message || 'Network error', data: {} as T };
-  }
-}
-
-async function requestDelete<T>(path: string): Promise<{ success: boolean; error?: string }> {
-  try {
-    const res = await fetch(buildUrl(path), {
-      method: 'DELETE',
-    });
-    if (!res.ok) {
-      const error = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-      throw new Error(error.error || `HTTP ${res.status}`);
-    }
-    return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error?.message || 'Network error' };
-  }
-}
+const get = <T>(path: string) => call<T>(path);
+const send = <T>(method: string, path: string, body?: unknown) =>
+  call<T>(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
 
 // ---------------------------------------------------------------------------
-// API client
+// API
 // ---------------------------------------------------------------------------
 const api = {
-  // Memory stats
-  getMemoryStats: () =>
-    request<{ total_facts: number; total_entities: number; total_documents: number; recent_facts: any[] }>('?action=stats'),
+  health: () => get<{ status: string; demo_mode?: boolean }>('/health'),
 
-  // Timeline
-  getTimeline: (days: number = 30) =>
-    request<{ events: Array<{ id: string; title: string; date: string; type: string; start_at?: string; time?: string; location?: string; description?: string }> }>(
-      `/v1/timeline?days=${days}`
-    ),
+  // Memory
+  getMemoryStats: () => get<MemoryStats>('/v1/memory'),
+  getDashboardData: (days = 30) =>
+    get<{
+      stats: MemoryStats;
+      activities: CalendarEvent[];
+      events: CalendarEvent[];
+      conflicts: Conflict[];
+      recent_documents: Source[];
+    }>(`/v1/memory/dashboard?days=${days}`),
+  getFacts: (limit = 200) => get<{ facts: MemoryFact[]; count: number }>(`/v1/memory/facts?limit=${limit}`),
+  getEntities: (limit = 200) => get<{ entities: Entity[]; count: number }>(`/v1/memory/entities?limit=${limit}`),
+  getGraph: () => get<{ nodes: GraphNode[]; links: GraphLink[] }>('/v1/memory/graph'),
 
-  // Events CRUD
-  createEvent: (event: Partial<CalendarEvent>) =>
-    requestPost('/v1/events', event),
+  // Ask
+  query: (query: string) => send<QueryResult>('POST', '/v1/query', { query }),
 
+  // Timeline / calendar
+  getTimeline: (days = 30) => get<{ events: CalendarEvent[]; count: number }>(`/v1/timeline?days=${days}`),
+  createEvent: (event: Partial<CalendarEvent>) => send<CalendarEvent>('POST', '/v1/events', event),
   updateEvent: (id: string, event: Partial<CalendarEvent>) =>
-    requestPut(`/v1/events/${id}`, event),
-
-  deleteEvent: (id: string) =>
-    requestDelete(`/v1/events/${id}`),
+    send<CalendarEvent>('PUT', `/v1/events/${encodeURIComponent(id)}`, event),
+  deleteEvent: (id: string) => send<{ success: boolean }>('DELETE', `/v1/events/${encodeURIComponent(id)}`),
 
   // Conflicts
-  getConflicts: () =>
-    request<{ conflicts: Conflict[] }>('/v1/conflicts'),
-
-  // Facts
-  getFacts: () =>
-    request<{ facts: MemoryFact[] }>('/v1/memory/facts'),
-
-  // Entities
-  getEntities: () =>
-    request<{ entities: Array<{ id: string; name: string; type: string; aliases: string[] }> }>(
-      '?action=entities'
-    ),
+  getConflicts: (status: 'unresolved' | 'resolved' | 'all' = 'unresolved') =>
+    get<{ conflicts: Conflict[]; count: number }>(`/v1/conflicts?status=${status}`),
+  resolveConflict: (id: string, resolution: 'keep_a' | 'keep_b' | 'both_valid' | 'dismissed', explanation = '') =>
+    send<{ success: boolean }>('POST', `/v1/conflicts/${encodeURIComponent(id)}/resolve`, { resolution, explanation }),
 
   // Sources
-  getSources: () =>
-    request<{ sources: Source[] }>('/v1/sources'),
+  getSources: (limit = 100) => get<{ sources: Source[]; count: number; total: number }>(`/v1/sources?limit=${limit}`),
+  getSource: (id: string) => get<any>(`/v1/sources/${encodeURIComponent(id)}`),
 
-  // Graph
-  getGraph: () =>
-    request<{ nodes: GraphNode[]; links: GraphLink[] }>('/v1/memory/graph'),
-
-  // Dashboard (consolidated)
-  getDashboardData: () =>
-    request<{
-      stats?: { total_facts: number; total_entities: number; total_documents: number; recent_facts: any[] };
-      activities?: any[];
-      conflicts?: Conflict[];
-    }>('/v1/dashboard'),
-
-  // File ingestion — must send raw FormData (never JSON.stringify it)
-  ingestFile: (file: File, options?: { type?: string }) => {
-    const formData = new FormData();
-    formData.append('file', file);
-    if (options?.type) {
-      formData.append('type', options.type);
-    }
-    return new Promise<{ success: boolean; data: any; error?: string }>((resolve) => {
-      fetch(buildUrl('/v1/ingest/file'), { method: 'POST', body: formData })
-        .then(async (res) => {
-          const json: any = await res.json().catch(() => ({}));
-          if (!res.ok) {
-            return resolve({
-              success: false,
-              error: json.detail || json.error || `HTTP ${res.status}`,
-              data: {},
-            });
-          }
-          return resolve({ success: true, data: json });
-        })
-        .catch((error: any) => resolve({ success: false, error: error?.message || 'Network error', data: {} }));
-    });
+  // Ingest — raw FormData, never JSON
+  ingestFile: (file: File, options?: { title?: string }) => {
+    const form = new FormData();
+    form.append('file', file);
+    if (options?.title) form.append('title', options.title);
+    return call<IngestResult>('/v1/ingest/file', { method: 'POST', body: form });
   },
+  ingestText: (text: string, title?: string) => send<IngestResult>('POST', '/v1/ingest/text', { text, title }),
 };
 
 export { api };
-export type { Conflict, MemoryFact, Source, CalendarEvent };

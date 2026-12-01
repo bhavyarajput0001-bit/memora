@@ -44,14 +44,14 @@ class ConnectorRunRequest(BaseModel):
 
 
 @router.get("/status")
-async def get_connector_status():
+def get_connector_status():
     """Get connector status and last run times."""
     mgr = get_connector_manager()
     return mgr.get_stats()
 
 
 @router.post("/run")
-async def run_connectors(request: ConnectorRunRequest):
+def run_connectors(request: ConnectorRunRequest):
     """Run connectors and return results."""
     mgr = get_connector_manager()
     if request.gmail:
@@ -74,7 +74,7 @@ async def run_connectors(request: ConnectorRunRequest):
 
 
 @router.post("/ingest")
-async def ingest_from_connectors(request: ConnectorRunRequest):
+def ingest_from_connectors(request: ConnectorRunRequest):
     """Run connectors and ingest all fetched items into MEMORA."""
     mgr = get_connector_manager()
     if request.gmail:

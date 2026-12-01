@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Search, ZoomIn, ZoomOut, Maximize, X } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import * as d3 from "d3";
+import { api } from "@/lib/api";
 
 interface GraphNode {
   id: string;
@@ -46,46 +47,10 @@ export default function GraphPage() {
       try {
         const response = await api.getGraph();
         if (response.success) {
-          // Handle graph data from backend
-          const data = response.data;
-          const graphNodes: GraphNode[] = [];
-          const graphLinks: GraphLink[] = [];
-          
-          // If backend returns nodes/links directly
-          if (data.nodes && data.links) {
-            setNodes(data.nodes);
-            setLinks(data.links);
-            return;
-          }
-          
-          // Demo data fallback
-          const demoNodes: GraphNode[] = [
-            { id: "atlas", label: "Project Atlas", type: "project" },
-            { id: "rahul", label: "Rahul Verma", type: "person" },
-            { id: "priya", label: "Priya Patel", type: "person" },
-            { id: "karan", label: "Karan Mehta", type: "person" },
-            { id: "aditi", label: "Aditi Sharma", type: "person" },
-            { id: "backend", label: "Backend Migration", type: "topic" },
-            { id: "demo", label: "Demo Prep", type: "event" },
-            { id: "sep26", label: "Sep 26", type: "date" },
-            { id: "conflict", label: "Deadline Conflict", type: "topic" },
-            { id: "vendor", label: "Vendor Delay", type: "topic" },
-          ];
-          
-          const demoLinks: GraphLink[] = [
-            { source: "rahul", target: "atlas", type: "works on" },
-            { source: "priya", target: "atlas", type: "works on" },
-            { source: "karan", target: "atlas", type: "works on" },
-            { source: "aditi", target: "atlas", type: "leads" },
-            { source: "atlas", target: "backend", type: "has" },
-            { source: "atlas", target: "demo", type: "has" },
-            { source: "demo", target: "sep26", type: "on" },
-            { source: "demo", target: "conflict", type: "blocked by" },
-            { source: "conflict", target: "vendor", type: "caused by" },
-          ];
-          
-          setNodes(demoNodes);
-          setLinks(demoLinks);
+          setNodes(response.data.nodes || []);
+          setLinks(response.data.links || []);
+        } else {
+          console.error("Failed to load graph data:", response.error);
         }
       } catch (error) {
         console.error("Failed to load graph data:", error);

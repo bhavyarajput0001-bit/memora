@@ -69,7 +69,7 @@ export default function MemoryPage() {
                 <div className="flex-1">
                   <div className="flex items-center gap-2 mb-1">
                     <span className={`text-xs px-2 py-0.5 rounded-lg ${memory.status === "confirmed" ? "bg-emerald-500/10 text-emerald-400" : memory.status === "likely_current" ? "bg-cyan-500/10 text-cyan-400" : "bg-amber-500/10 text-amber-400"}`}>{memory.status}</span>
-                    <span className="text-xs text-slate-300">{new Date(memory.observed_at).toLocaleDateString()}</span>
+                    <span className="text-xs text-slate-300">{memory.observed_at ? new Date(memory.observed_at).toLocaleDateString() : "—"}</span>
                   </div>
                   <div className="text-sm text-slate-200 font-medium">{statement}</div>
                 </div>

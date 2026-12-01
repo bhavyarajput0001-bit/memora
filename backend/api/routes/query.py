@@ -14,8 +14,8 @@ class QueryRequest(BaseModel):
     user_id: Optional[str] = None
 
 
-@router.post("/", dependencies=[Depends(rate_limit)])
-async def execute_query(request: QueryRequest):
+@router.post("", dependencies=[Depends(rate_limit)])
+def execute_query(request: QueryRequest):
     """Execute a query against the knowledge base."""
     if not request.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")

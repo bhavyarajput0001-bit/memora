@@ -1,10 +1,10 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, type ReactElement } from "react";
 import { AlertTriangle, CheckCircle, X } from "lucide-react";
 import { useErrorContext, useToasts } from "@/lib/error-context";
 
-const SeverityIcon: Record<"info" | "warning" | "error" | "success", JSX.Element> =
+const SeverityIcon: Record<"info" | "warning" | "error" | "success", ReactElement> =
 {
   info: <CheckCircle className="text-cyan-400" size={14} />,
   success: <CheckCircle className="text-emerald-400" size={14} />,

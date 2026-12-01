@@ -1,148 +1,164 @@
-"""MEMORA conflict detection engine.
+"""MEMORA conflict detection.
 
-Detects conflicts between facts about the same subject/predicate but different objects.
-Does NOT silently overwrite conflicts.
+Two facts conflict when they share a subject and a single-valued predicate
+(a deadline, a status, ...) but their normalized values differ. Multi-valued
+predicates (works_on, owns, ...) never conflict. Nothing is overwritten: both
+facts stay, the pair is recorded, and the newer one is flagged as likely current.
 """
-from datetime import datetime
-from typing import Optional
-from sqlalchemy import text
+from collections import defaultdict
+from itertools import combinations
+from typing import Iterable, Optional
+
+from sqlalchemy import func
 
 from backend.db import get_session
-from backend.models import Fact, Conflict
+from backend.models import Conflict, Document, Fact
+from backend.utils import generate_id, normalize_value, utcnow
+
+SINGLE_VALUED_PREDICATES = {
+    "has_deadline", "has_status", "scheduled_for", "has_date", "located_at",
+    "has_priority", "has_value", "reports_to", "assigned_to",
+}
+RESOLUTIONS = {"keep_a", "keep_b", "both_valid", "dismissed", "likely_superseded"}
 
 
-CONFLICT_FIELDS = ["object", "status", "confidence"]
-
-
-def detect_conflicts() -> list[dict]:
-    """Detect all conflicts in the knowledge base."""
+def detect_conflicts(subjects: Optional[Iterable[str]] = None) -> list[dict]:
+    """Record new conflicts (optionally only for `subjects`). Returns the newly created ones."""
     with get_session() as db:
-        # Find facts with same subject + predicate but different objects
-        results = db.execute(text("""
-            SELECT 
-                f1.id as fact_a_id,
-                f1.subject as subject,
-                f1.predicate as predicate,
-                f1.object as object_a,
-                f2.id as fact_b_id,
-                f2.object as object_b,
-                f1.observed_at as observed_a,
-                f2.observed_at as observed_b,
-                f1.source_id as source_a_id,
-                f2.source_id as source_b_id,
-                f1.confidence as confidence_a,
-                f2.confidence as confidence_b
-            FROM facts f1
-            JOIN facts f2 ON f1.subject = f2.subject 
-                AND f1.predicate = f2.predicate 
-                AND f1.id < f2.id
-                AND f1.object != f2.object
-                AND f2.status NOT IN ('outdated', 'superseded')
-                AND f1.status NOT IN ('outdated', 'superseded')
-            ORDER BY f1.subject, f1.predicate
-        """))
-        
-        conflicts = []
-        for row in results:
-            # Check if this conflict already exists
-            existing = db.query(Conflict).filter(
-                ((Conflict.fact_a_id == row[0] and Conflict.fact_b_id == row[1]) |
-                 (Conflict.fact_a_id == row[1] and Conflict.fact_b_id == row[0]))
-            ).first()
-            
-            if not existing:
-                new_conflict = Conflict(
-                    fact_a_id=row[0],
-                    fact_b_id=row[1],
+        q = db.query(Fact).filter(
+            Fact.predicate.in_(SINGLE_VALUED_PREDICATES),
+            Fact.status.notin_(("outdated", "superseded")),
+        )
+        if subjects is not None:
+            names = {s.lower() for s in subjects}
+            if not names:
+                return []
+            q = q.filter(func.lower(Fact.subject).in_(names))
+        facts = q.all()
+
+        groups: dict[tuple[str, str], list[Fact]] = defaultdict(list)
+        for f in facts:
+            groups[(f.subject.lower(), f.predicate)].append(f)
+
+        existing = {
+            (a, b) for a, b in db.query(Conflict.fact_a_id, Conflict.fact_b_id)
+            .filter(Conflict.fact_a_id.in_([f.id for f in facts])).all()
+        }
+
+        created = []
+        for (_, predicate), group in groups.items():
+            for f1, f2 in combinations(group, 2):
+                if normalize_value(f1.object) == normalize_value(f2.object):
+                    continue
+                a, b = sorted((f1, f2), key=lambda f: f.id)
+                if (a.id, b.id) in existing:
+                    continue
+                newer, older = _order_by_recency(a, b)
+                resolution = "likely_superseded" if newer is not None else "unresolved"
+                conflict = Conflict(
+                    id=generate_id("cfl_"),
+                    fact_a_id=a.id,
+                    fact_b_id=b.id,
                     field="object",
-                    resolution="unresolved",
-                    explanation=_generate_explanation(row),
+                    resolution=resolution,
+                    explanation=_explain(a, b, newer),
                     status="unresolved",
+                    created_at=utcnow(),
                 )
-                db.add(new_conflict)
-                conflicts.append({
-                    "id": "conflict_" + str(len(conflicts)),
-                    "fact_a_id": row[0],
-                    "fact_b_id": row[1],
-                    "subject": row[1],
-                    "predicate": row[2],
-                    "object_a": row[3],
-                    "object_b": row[5],
-                    "observed_a": row[6],
-                    "observed_b": row[7],
-                    "source_a_id": row[8],
-                    "source_b_id": row[9],
-                    "confidence_a": row[10],
-                    "confidence_b": row[11],
-                    "resolution": "unresolved",
-                })
-        
+                db.add(conflict)
+                existing.add((a.id, b.id))
+                a.conflict_state = b.conflict_state = "conflicting"
+                created.append(conflict.id)
         db.commit()
-        return conflicts
+    return [c for c in get_conflicts() if c["id"] in set(created)]
 
 
-def _generate_explanation(row) -> str:
-    """Generate a human-readable explanation of the conflict."""
-    return (
-        f"Facts about '{row[1]}' '{row[2]}' conflict:\n"
-        f"  - Value A: '{row[3]}' (observed: {row[6]}, confidence: {row[10]})\n"
-        f"  - Value B: '{row[5]}' (observed: {row[7]}, confidence: {row[11]})"
-    )
+def _order_by_recency(a: Fact, b: Fact) -> tuple[Optional[Fact], Optional[Fact]]:
+    if a.observed_at and b.observed_at and a.observed_at != b.observed_at:
+        return (a, b) if a.observed_at > b.observed_at else (b, a)
+    return None, None
 
 
-def get_conflicts(status: Optional[str] = None) -> list[dict]:
-    """Get all conflicts, optionally filtered by status."""
+def _explain(a: Fact, b: Fact, newer: Optional[Fact]) -> str:
+    text = f"'{a.subject}' {a.predicate.replace('_', ' ')}: '{a.object}' vs '{b.object}'."
+    if newer is not None:
+        text += f" The value '{newer.object}' was observed more recently."
+    return text
+
+
+def get_conflicts(status: Optional[str] = None, limit: int = 200) -> list[dict]:
+    """Conflicts with both facts and their source documents, in two queries."""
     with get_session() as db:
-        query = db.query(Conflict)
+        q = db.query(Conflict)
         if status:
-            query = query.filter(Conflict.status == status)
-        conflicts = query.order_by(Conflict.created_at.desc()).all()
-        
-        results = []
+            q = q.filter(Conflict.status == status)
+        conflicts = q.order_by(Conflict.created_at.desc()).limit(limit).all()
+        fact_ids = {c.fact_a_id for c in conflicts} | {c.fact_b_id for c in conflicts}
+        rows = (
+            db.query(Fact, Document.filename)
+            .join(Document, Document.id == Fact.source_id)
+            .filter(Fact.id.in_(fact_ids))
+            .all()
+        ) if fact_ids else []
+        facts = {f.id: (f, filename) for f, filename in rows}
+
+        out = []
         for c in conflicts:
-            fact_a = db.query(Fact).filter(Fact.id == c.fact_a_id).first()
-            fact_b = db.query(Fact).filter(Fact.id == c.fact_b_id).first()
-            doc_a = db.query(type('D', (), {'filename': None})).filter(type('D', (), {'id': fact_a.source_id})).first() if fact_a else None
-            doc_b = db.query(type('D', (), {'filename': None})).filter(type('D', (), {'id': fact_b.source_id})).first() if fact_b else None
-            
-            results.append({
+            if c.fact_a_id not in facts or c.fact_b_id not in facts:
+                continue
+            fa, fname_a = facts[c.fact_a_id]
+            fb, fname_b = facts[c.fact_b_id]
+            out.append({
                 "id": c.id,
-                "subject": fact_a.subject if fact_a else None,
-                "predicate": fact_a.predicate if fact_a else None,
-                "fact_a": {
-                    "id": fact_a.id,
-                    "object": fact_a.object,
-                    "observed_at": fact_a.observed_at.isoformat() if fact_a and fact_a.observed_at else None,
-                    "confidence": fact_a.confidence if fact_a else None,
-                    "source_id": fact_a.source_id if fact_a else None,
-                },
-                "fact_b": {
-                    "id": fact_b.id,
-                    "object": fact_b.object,
-                    "observed_at": fact_b.observed_at.isoformat() if fact_b and fact_b.observed_at else None,
-                    "confidence": fact_b.confidence if fact_b else None,
-                    "source_id": fact_b.source_id if fact_b else None,
-                },
+                "subject": fa.subject,
+                "predicate": fa.predicate,
+                "value_a": fa.object,
+                "value_b": fb.object,
+                "fact_a": _fact_view(fa, fname_a),
+                "fact_b": _fact_view(fb, fname_b),
                 "resolution": c.resolution,
                 "explanation": c.explanation,
                 "status": c.status,
-                "created_at": c.created_at.isoformat(),
+                "severity": "high" if fa.predicate in ("has_deadline", "scheduled_for", "has_date") else "medium",
+                "created_at": c.created_at.isoformat() if c.created_at else None,
             })
-        
-        return results
+        return out
+
+
+def _fact_view(f: Fact, filename: str) -> dict:
+    observed = f.observed_at.isoformat() if f.observed_at else None
+    return {
+        "id": f.id,
+        "object": f.object,
+        "value": f.object,
+        "source_id": f.source_id,
+        "source": filename,
+        "observed_at": observed,
+        "date": observed[:10] if observed else None,
+        "confidence": f.confidence,
+        "snippet": (f.source_location or {}).get("snippet"),
+    }
 
 
 def resolve_conflict(conflict_id: str, resolution: str, explanation: str = "") -> bool:
-    """Mark a conflict as resolved."""
+    """Resolve a conflict. keep_a/keep_b mark the other fact as superseded."""
+    if resolution not in RESOLUTIONS:
+        raise ValueError(f"resolution must be one of {sorted(RESOLUTIONS)}")
     with get_session() as db:
-        conflict = db.query(Conflict).filter(Conflict.id == conflict_id).first()
+        conflict = db.get(Conflict, conflict_id)
         if not conflict:
             return False
-        
         conflict.resolution = resolution
         conflict.status = "resolved"
         if explanation:
             conflict.explanation = explanation
-        
+        if resolution in ("keep_a", "keep_b"):
+            loser_id = conflict.fact_b_id if resolution == "keep_a" else conflict.fact_a_id
+            winner_id = conflict.fact_a_id if resolution == "keep_a" else conflict.fact_b_id
+            loser, winner = db.get(Fact, loser_id), db.get(Fact, winner_id)
+            if loser:
+                loser.status, loser.conflict_state = "superseded", "superseded"
+            if winner:
+                winner.status, winner.conflict_state = "confirmed", "superseding"
         db.commit()
         return True

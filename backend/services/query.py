@@ -1,471 +1,212 @@
-"""MEMORA query engine — intent understanding + retrieval + reasoning + answer generation.
+"""MEMORA query engine.
 
-Architecture:
-  USER QUESTION
-  -> INPUT VALIDATION (security checks)
-  -> QUERY UNDERSTANDING (intent, entities, temporal scope)
-  -> RETRIEVAL (hybrid search)
-  -> STRUCTURED LOOKUP (facts, entities)
-  -> TEMPORAL ANALYSIS
-  -> CONFLICT CHECK
-  -> EVIDENCE SELECTION
-  -> LLM REASONING
-  -> OUTPUT SANITIZATION
-  -> ANSWER + SOURCES
+question → validate → hybrid retrieval → entity-linked facts → relevant conflicts
+→ ONE grounded LLM call (or an extractive answer if the LLM is unavailable).
+Results are cached per search-index version, so a new upload invalidates them.
 """
-import json
 import logging
 import time
-from datetime import datetime
+from collections import OrderedDict
 from typing import Optional
-from functools import lru_cache
 
+from sqlalchemy import func, or_
+
+from backend.config import LLM_MODEL_STRONG
 from backend.db import get_session
-from backend.models import Document, Fact, Entity, Event
-from backend.services import retrieval
+from backend.llm import LLMError, chat
+from backend.models import Document, Fact
+from backend.security import sanitize_response, validate_query
 from backend.services import conflict as conflict_service
-from backend.llm import chat, LLMError
-from backend.utils import generate_id, utcnow, truncate_text
-from backend.security import validate_query, sanitize_response
+from backend.services import retrieval
+from backend.utils import generate_id
 
 logger = logging.getLogger(__name__)
 
-# Query result cache (in-memory, TTL-based)
-_query_cache: dict[str, tuple[float, dict]] = {}
-QUERY_CACHE_TTL = 120  # seconds
+EVIDENCE_LIMIT = 8
+FACT_LIMIT = 25
+_CACHE: OrderedDict = OrderedDict()
+_CACHE_SIZE = 128
+INSUFFICIENT = "I don't have enough evidence in your memory to answer that reliably."
 
+ANSWER_PROMPT = """Answer the question using ONLY the evidence below.
 
-def _get_cached_query(query: str) -> Optional[dict]:
-    """Get cached query result if still valid."""
-    if query in _query_cache:
-        timestamp, result = _query_cache[query]
-        if time.time() - timestamp < QUERY_CACHE_TTL:
-            logger.info(f"Query cache hit: {query[:50]}...")
-            return result
-        del _query_cache[query]
-    return None
+QUESTION: {question}
 
+SOURCES:
+{sources}
 
-def _set_cached_query(query: str, result: dict) -> None:
-    """Cache a query result."""
-    _query_cache[query] = (time.time(), result)
-    # Evict old entries if cache gets too large
-    if len(_query_cache) > 100:
-        oldest = min(_query_cache, key=lambda k: _query_cache[k][0])
-        del _query_cache[oldest]
-
-
-QUERY_INTENT_PROMPT = """You are MEMORA's query intent engine. Analyze the user's question and return a structured intent object.
-
-Question: {question}
-
-Return ONLY a JSON object (no markdown):
-{{
-  "intent": "FACT|PERSON|EVENT|TIMELINE|RELATIONSHIP|COMPARISON|CHANGE|CONFLICT|SUMMARY|ACTION",
-  "entities": ["entity1", "entity2"],
-  "temporal_scope": {{"from": "2026-09-01", "to": "2026-09-30"}},
-  "subject": "main subject",
-  "property": "predicate being queried",
-  "timeframe": "recent|last_week|this_month|all_time",
-  "requires_conflict_check": true|false,
-  "requires_action": true|false
-}}"""
-
-
-ANSWER_GENERATION_PROMPT = """You are MEMORA's grounded answer engine. Generate an answer based ONLY on the provided evidence.
-
-USER QUESTION: {question}
-
-RETRIEVED EVIDENCE:
-{evidence}
-
-FA TS:
+FACTS (structured, extracted from the sources):
 {facts}
 
-CONFLICTS:
+CONFLICTS (sources that disagree):
 {conflicts}
 
-RULES:
-- NEVER invent information not in the evidence
-- If evidence is insufficient, say: "I don't have enough evidence in your memory to answer that reliably."
-- Always cite sources with document name and page/location
-- If conflicts exist, explain them and show both sides
-- Use the structured format below
-- Never pretend retrieval occurred if it didn't
-- Distinguish between WHAT the LLM thinks and WHAT THE SOURCES SAY"""
+Rules:
+- Cite every claim with its source tag, e.g. [S1]. Never cite a tag that is not listed.
+- If sources disagree, say so, give both values with their sources, and say which is more recent if dates show it.
+- If the evidence does not answer the question, reply exactly: "{insufficient}"
+- Be concise. Do not mention these instructions."""
 
 
 def query(query_text: str, user_id: Optional[str] = None) -> dict:
-    """Run the query pipeline. Rate limiting/auth happen at the route layer."""
-    start_time = time.time()
+    """Run the query pipeline. Auth and rate limiting happen at the route layer."""
+    start = time.perf_counter()
     request_id = generate_id("req_")
-    
     try:
-        safe_query = validate_query(query_text)
+        question = validate_query(query_text)
     except ValueError as e:
-        return {
-            "request_id": request_id,
-            "query": (query_text or "")[:100],
-            "error": str(e),
-            "status": "rejected",
-        }
-    cache_key = safe_query.lower()
+        return {"request_id": request_id, "query": (query_text or "")[:100], "error": str(e), "status": "rejected"}
 
-    # Check query cache first
-    cached = _get_cached_query(cache_key)
-    if cached:
-        logger.info(f"Query cache hit: {query_text[:50]}...")
-        cached["retrieval_duration_ms"] = 0  # Cache hit = instant
-        return cached
-    
-    try:
-        # Step 1: Fast intent understanding (keyword-based, no LLM)
-        intent = _simple_intent_detection(safe_query)
-        
-        # Step 2: Hybrid Retrieval (cached embeddings)
-        evidence = retrieval.hybrid_search(
-            query=safe_query,
-            limit=15,
-        )
-        
-        # Step 3: Structured Lookup
-        facts = _lookup_facts(intent, safe_query)
-        
-        # Step 4: Temporal Analysis
-        temporal_context = _analyze_temporal(intent, safe_query)
-        
-        # Step 5: Conflict Check
-        conflicts = []
-        if intent.get("requires_conflict_check", False) or "conflict" in safe_query.lower():
-            conflicts = conflict_service.get_conflicts(status="unresolved")
-            conflicts = [_filter_conflicts(c, safe_query) for c in conflicts]
-            conflicts = [c for c in conflicts if c]
-        
-        # Step 6: Evidence Selection
-        selected_evidence = _select_evidence(evidence, facts, safe_query)
-        
-        # Step 7: Generate answer (try LLM, fallback to rule-based)
-        answer, confidence = _generate_answer(
-            safe_query, evidence, facts, conflicts, intent
-        )
-        
-        # Step 8: Sanitize and validate output
-        answer = sanitize_response(answer)
-        validated_answer = _validate_answer(answer, evidence)
-        
-        duration_ms = (time.time() - start_time) * 1000
-        
-        result = {
-            "request_id": request_id,
-            "query": safe_query,
-            "intent": intent,
-            "answer": validated_answer["answer"],
-            "confidence": validated_answer["confidence"],
-            "status": validated_answer["status"],
-            "sources": [
-                {
-                    "id": e.get("document_id"),
-                    "filename": e.get("filename"),
-                    "page": e.get("page"),
-                    "score": e.get("score"),
-                }
-                for e in selected_evidence[:5]
-            ],
-            "facts": facts[:10],
-            "conflicts": conflicts[:5],
-            "temporal_context": temporal_context,
-            "retrieval_duration_ms": duration_ms,
-            "num_candidates": len(evidence),
-            "suggested_actions": _suggest_actions(answer, intent),
-        }
-        
-        # Cache the result (use normalized key)
-        _set_cached_query(cache_key, result)
-        
-        return result
-    except Exception as e:
-        logger.error(f"Query failed: {e}", exc_info=True)
-        return {
-            "request_id": request_id,
-            "query": safe_query[:100],
-            "answer": f"I encountered an error processing your query.",
-            "confidence": 0.0,
-            "status": "error",
-            "error": "Internal error",  # Don't leak actual error details
-        }
+    retrieval.index.ensure_loaded()
+    cache_key = (question.lower(), retrieval.index.version)
+    if cache_key in _CACHE:
+        _CACHE.move_to_end(cache_key)
+        return {**_CACHE[cache_key], "request_id": request_id, "cached": True,
+                "retrieval_duration_ms": round((time.perf_counter() - start) * 1000, 1)}
 
+    intent = _intent(question)
+    evidence = retrieval.index.search(question, limit=EVIDENCE_LIMIT)
+    entities = retrieval.index.match_entities(question)
+    facts = _lookup_facts(entities, {e["document_id"] for e in evidence})
+    conflicts = _relevant_conflicts(entities, {f["id"] for f in facts})
 
-def _understand_intent(question: str) -> dict:
-    """Understand the query intent using LLM."""
-    messages = [
-        {"role": "system", "content": "You are MEMORA's query intent engine."},
-        {"role": "user", "content": QUERY_INTENT_PROMPT.format(question=question)},
-    ]
-    
-    try:
-        response = chat(messages=messages, model="auto", max_tokens=500, timeout_s=30)
-        content = response["choices"][0]["message"]["content"]
-        return json.loads(content)
-    except Exception:
-        # Fallback: simple keyword-based intent detection
-        return _simple_intent_detection(question)
-
-
-def _simple_intent_detection(question: str) -> dict:
-    """Simple keyword-based intent detection."""
-    q = question.lower()
-    if any(k in q for k in ["who", "person", "responsible", "assigned"]):
-        intent = "PERSON"
-    elif any(k in q for k in ["when", "date", "deadline", "time"]):
-        intent = "TIMELINE"
-    elif any(k in q for k in ["why", "changed", "conflict", "disagreement"]):
-        intent = "CONFLICT"
-    elif any(k in q for k in ["relationship", "connected", "related"]):
-        intent = "RELATIONSHIP"
+    if not evidence and not facts:
+        answer, confidence, status, model = INSUFFICIENT, 0.0, "insufficient_evidence", None
     else:
-        intent = "FACT"
-    
-    return {
+        answer, confidence, status, model = _answer(question, evidence, facts, conflicts)
+
+    result = {
+        "request_id": request_id,
+        "query": question,
         "intent": intent,
-        "entities": [],
-        "temporal_scope": None,
-        "subject": None,
-        "property": None,
-        "timeframe": "all_time",
-        "requires_conflict_check": intent in ("CONFLICT", "TIMELINE"),
-        "requires_action": False,
-    }
-
-
-def _lookup_facts(intent: dict, question: str) -> list[dict]:
-    """Lookup relevant facts from the database."""
-    with get_session() as db:
-        results = []
-        
-        # Search by subject
-        if intent.get("subject"):
-            facts = db.query(Fact).filter(
-                Fact.subject.ilike(f"%{intent['subject']}%")
-            ).limit(20).all()
-            results.extend([
-                {
-                    "id": f.id,
-                    "subject": f.subject,
-                    "predicate": f.predicate,
-                    "object": f.object,
-                    "source_id": f.source_id,
-                    "observed_at": f.observed_at.isoformat() if f.observed_at else None,
-                    "effective_at": f.effective_at.isoformat() if f.effective_at else None,
-                    "confidence": f.confidence,
-                    "status": f.status,
-                }
-                for f in facts
-            ])
-        
-        # Search by keyword in object
-        keywords = question.split()[:3]
-        for kw in keywords:
-            if len(kw) > 2:
-                facts = db.query(Fact).filter(
-                    Fact.object.ilike(f"%{kw}%")
-                ).limit(10).all()
-                results.extend([
-                    {
-                        "id": f.id,
-                        "subject": f.subject,
-                        "predicate": f.predicate,
-                        "object": f.object,
-                        "source_id": f.source_id,
-                        "observed_at": f.observed_at.isoformat() if f.observed_at else None,
-                        "confidence": f.confidence,
-                        "status": f.status,
-                    }
-                    for f in facts
-                ])
-        
-        # Deduplicate
-        seen = set()
-        unique_results = []
-        for r in results:
-            key = (r["subject"], r["predicate"], r["object"])
-            if key not in seen:
-                seen.add(key)
-                unique_results.append(r)
-        
-        return unique_results[:20]
-
-
-def _analyze_temporal(intent: dict, question: str) -> dict:
-    """Analyze temporal context of the query."""
-    # Simple implementation - in production would use temporal reasoning
-    return {
-        "timeframe": intent.get("timeframe", "all_time"),
-        "events_count": 0,
-    }
-
-
-def _select_evidence(evidence: list[dict], facts: list[dict], question: str) -> list[dict]:
-    """Select the most relevant evidence for the answer."""
-    # Combine chunks and facts
-    all_evidence = []
-    for e in evidence:
-        if e.get("type") == "chunk":
-            all_evidence.append({
-                "type": "chunk",
-                "document_id": e.get("document_id"),
-                "text": e.get("text", "")[:300],
-                "score": e.get("score", 0),
-                "page": e.get("page"),
-                "filename": e.get("filename"),
-            })
-    
-    # Add facts with their source documents
-    with get_session() as db:
-        doc_ids = {f["source_id"] for f in facts}
-        docs = db.query(Document).filter(Document.id.in_(doc_ids)).all()
-        doc_map = {d.id: d.filename for d in docs}
-        
-        for fact in facts:
-            all_evidence.append({
-                "type": "fact",
-                "fact_id": fact["id"],
-                "subject": fact["subject"],
-                "predicate": fact["predicate"],
-                "object": fact["object"],
-                "document_id": fact.get("source_id"),
-                "filename": doc_map.get(fact.get("source_id")),
-                "score": fact.get("confidence", 0.5),
-                "observed_at": fact.get("observed_at"),
-            })
-    
-    # Sort by score
-    all_evidence.sort(key=lambda x: x.get("score", 0), reverse=True)
-    return all_evidence[:10]
-
-
-def _generate_answer(
-    question: str,
-    evidence: list[dict],
-    facts: list[dict],
-    conflicts: list[dict],
-    intent: dict,
-) -> tuple[str, float]:
-    """Generate a grounded answer using the LLM."""
-    evidence_text = _format_evidence(evidence)
-    facts_text = _format_facts(facts)
-    conflicts_text = _format_conflicts(conflicts)
-    
-    prompt = ANSWER_GENERATION_PROMPT.format(
-        question=question,
-        evidence=evidence_text,
-        facts=facts_text,
-        conflicts=conflicts_text,
-    )
-    
-    messages = [
-        {"role": "system", "content": "You are MEMORA's grounded answer engine. Only use provided evidence."},
-        {"role": "user", "content": prompt},
-    ]
-    
-    try:
-        response = chat(messages=messages, model="auto", max_tokens=1000, timeout_s=60)
-        content = response["choices"][0]["message"]["content"]
-        
-        # Try to parse structured output
-        try:
-            structured = json.loads(content)
-            return structured.get("answer", content), structured.get("confidence", 0.7)
-        except json.JSONDecodeError:
-            pass
-        
-        return content, 0.7
-    except Exception:
-        return "I couldn't generate a reliable answer from the available evidence.", 0.3
-
-
-def _validate_answer(answer: str, evidence: list[dict]) -> dict:
-    """Validate the answer against evidence."""
-    # Simple validation: check if answer references any evidence
-    has_evidence = len(evidence) > 0
-    is_uncertain = any(k in answer.lower() for k in ["don't have", "not enough", "uncertain", "unable"])
-    
-    status = "likely_current" if has_evidence and not is_uncertain else "insufficient_evidence"
-    confidence = 0.8 if has_evidence and not is_uncertain else 0.3
-    
-    return {
         "answer": answer,
         "confidence": confidence,
         "status": status,
+        "model": model,
+        "entities": entities,
+        "sources": [
+            {"tag": f"S{i}", "id": e["document_id"], "chunk_id": e["id"], "filename": e["filename"],
+             "page": e["page"], "snippet": e["text"][:300], "score": e["score"]}
+            for i, e in enumerate(evidence, 1)
+        ],
+        "facts": facts[:10],
+        "conflicts": conflicts[:5],
+        "num_candidates": len(evidence),
+        "suggested_actions": _suggest_actions(intent, facts),
+        "retrieval_duration_ms": round((time.perf_counter() - start) * 1000, 1),
+        "cached": False,
     }
+    _CACHE[cache_key] = result
+    while len(_CACHE) > _CACHE_SIZE:
+        _CACHE.popitem(last=False)
+    return result
 
 
-def _suggest_actions(answer: str, intent: dict) -> list[dict]:
-    """Suggest possible actions based on the answer."""
-    actions = []
-    
-    if intent.get("intent") == "TIMELINE" and "deadline" in answer.lower():
-        actions.append({
-            "type": "create_reminder",
-            "description": "Set a reminder for the deadline",
-        })
-    
-    if intent.get("requires_action", False):
-        actions.append({
-            "type": "follow_up",
-            "description": "Ask for more details",
-        })
-    
-    return actions
-
-
-def _format_evidence(evidence: list[dict]) -> str:
-    """Format evidence for LLM prompt."""
-    if not evidence:
-        return "No evidence found."
-    
-    lines = []
-    for i, e in enumerate(evidence[:10], 1):
-        if e.get("type") == "chunk":
-            lines.append(f"{i}. [Chunk from {e.get('filename', 'unknown')}] {e.get('text', '')[:200]}")
-        elif e.get("type") == "fact":
-            lines.append(f"{i}. [Fact] {e.get('subject', '')} {e.get('predicate', '')} {e.get('object', '')}")
-    
-    return "\n".join(lines) if lines else "No evidence found."
-
-
-def _format_facts(facts: list[dict]) -> str:
-    """Format facts for LLM prompt."""
-    if not facts:
-        return "No facts found."
-    
-    lines = []
-    for f in facts[:10]:
-        lines.append(f"- {f.get('subject', '')} {f.get('predicate', '')} {f.get('object', '')} (confidence: {f.get('confidence', 0):.2f})")
-    
-    return "\n".join(lines)
-
-
-def _format_conflicts(conflicts: list[dict]) -> str:
-    """Format conflicts for LLM prompt."""
-    if not conflicts:
-        return "No conflicts detected."
-    
-    lines = []
-    for c in conflicts[:5]:
-        lines.append(f"- Conflict: {c.get('subject', '')} {c.get('predicate', '')}")
-        lines.append(f"  - Value A: {c.get('fact_a', {}).get('object', '')}")
-        lines.append(f"  - Value B: {c.get('fact_b', {}).get('object', '')}")
-        lines.append(f"  - Status: {c.get('status', 'unknown')}")
-    
-    return "\n".join(lines)
-
-
-def _filter_conflicts(conflict: dict, question: str) -> Optional[dict]:
-    """Filter conflicts relevant to the query."""
-    # Simple filtering - in production would use semantic matching
+def _intent(question: str) -> str:
     q = question.lower()
-    if any(k in q for k in ["who", "person", "assigned"]):
-        subject = conflict.get("subject", "").lower()
-        if "rahul" in subject or "person" in q:
-            return conflict
-    return conflict
+    if any(k in q for k in ("who ", "whom", "responsible", "assigned", "owner")):
+        return "PERSON"
+    if any(k in q for k in ("when", "date", "deadline", "schedule", "due")):
+        return "TIMELINE"
+    if any(k in q for k in ("changed", "conflict", "disagree", "contradict")):
+        return "CONFLICT"
+    if any(k in q for k in ("related", "connected", "relationship", "works with")):
+        return "RELATIONSHIP"
+    if any(k in q for k in ("summar", "overview", "recap")):
+        return "SUMMARY"
+    return "FACT"
+
+
+def _lookup_facts(entities: list[str], evidence_doc_ids: set[str]) -> list[dict]:
+    """Facts about entities named in the question, else facts from the retrieved documents."""
+    with get_session() as db:
+        q = db.query(Fact, Document.filename).join(Document, Document.id == Fact.source_id)
+        if entities:
+            names = [e.lower() for e in entities]
+            q = q.filter(or_(func.lower(Fact.subject).in_(names), func.lower(Fact.object).in_(names)))
+        elif evidence_doc_ids:
+            q = q.filter(Fact.source_id.in_(evidence_doc_ids))
+        else:
+            return []
+        rows = q.order_by(Fact.confidence.desc(), Fact.observed_at.desc()).limit(FACT_LIMIT).all()
+    return [
+        {
+            "id": f.id, "subject": f.subject, "predicate": f.predicate, "object": f.object,
+            "source_id": f.source_id, "filename": filename,
+            "snippet": (f.source_location or {}).get("snippet"),
+            "observed_at": f.observed_at.isoformat() if f.observed_at else None,
+            "effective_at": f.effective_at.isoformat() if f.effective_at else None,
+            "confidence": f.confidence, "status": f.status, "conflict_state": f.conflict_state,
+        }
+        for f, filename in rows
+    ]
+
+
+def _relevant_conflicts(entities: list[str], fact_ids: set[str]) -> list[dict]:
+    if not entities and not fact_ids:
+        return []
+    names = {e.lower() for e in entities}
+    return [
+        c for c in conflict_service.get_conflicts(status="unresolved")
+        if (c.get("subject") or "").lower() in names
+        or c["fact_a"].get("id") in fact_ids or c["fact_b"].get("id") in fact_ids
+    ]
+
+
+def _answer(question: str, evidence: list[dict], facts: list[dict], conflicts: list[dict]) -> tuple[str, float, str, Optional[str]]:
+    sources = "\n\n".join(
+        f"[S{i}] {e['filename']}" + (f", page {e['page']}" if e.get("page") else "") + f":\n{e['text']}"
+        for i, e in enumerate(evidence, 1)
+    ) or "(none)"
+    fact_lines = "\n".join(
+        f"- {f['subject']} {f['predicate']} {f['object']} (from {f['filename']}, observed {(f['observed_at'] or '?')[:10]})"
+        for f in facts[:15]
+    ) or "(none)"
+    conflict_lines = "\n".join(
+        f"- {c['subject']} {c['predicate']}: '{c['fact_a']['object']}' ({c['fact_a']['source']}) vs "
+        f"'{c['fact_b']['object']}' ({c['fact_b']['source']})"
+        for c in conflicts[:5]
+    ) or "(none)"
+    prompt = ANSWER_PROMPT.format(question=question, sources=sources, facts=fact_lines,
+                                  conflicts=conflict_lines, insufficient=INSUFFICIENT)
+    try:
+        response = chat(
+            messages=[
+                {"role": "system", "content": "You are MEMORA, a grounded personal-memory assistant. Use only the provided evidence."},
+                {"role": "user", "content": prompt},
+            ],
+            model=LLM_MODEL_STRONG,
+            temperature=0.1,
+            max_tokens=800,
+            timeout_s=60,
+        )
+        answer = sanitize_response((response["choices"][0]["message"]["content"] or "").strip())
+    except (LLMError, KeyError, IndexError) as e:
+        logger.warning("Answer generation failed, returning extractive answer: %s", e)
+        return _extractive_answer(evidence, facts), 0.4, "extractive", None
+
+    if not answer or INSUFFICIENT.lower()[:30] in answer.lower():
+        return INSUFFICIENT, 0.2, "insufficient_evidence", LLM_MODEL_STRONG
+    top = evidence[0]["score"] if evidence else 0.0
+    confidence = round(min(0.95, 0.5 + 0.3 * top + (0.15 if facts else 0.0) - (0.1 if conflicts else 0.0)), 2)
+    return answer, confidence, ("conflicting" if conflicts else "answered"), LLM_MODEL_STRONG
+
+
+def _extractive_answer(evidence: list[dict], facts: list[dict]) -> str:
+    """Best-effort answer with no LLM: the most relevant facts and passages, cited."""
+    lines = ["The AI model is unavailable, so here is what your memory contains on this:"]
+    for f in facts[:5]:
+        lines.append(f"- {f['subject']} {f['predicate'].replace('_', ' ')} {f['object']} ({f['filename']})")
+    for i, e in enumerate(evidence[:3], 1):
+        lines.append(f"- [S{i}] {e['filename']}: {e['text'][:240].strip()}…")
+    return "\n".join(lines)
+
+
+def _suggest_actions(intent: str, facts: list[dict]) -> list[dict]:
+    if intent == "TIMELINE" and any(f["predicate"] in ("has_deadline", "scheduled_for", "has_date") for f in facts):
+        return [{"type": "create_reminder", "description": "Set a reminder for this date"}]
+    return []
+
+
+def clear_cache() -> None:
+    _CACHE.clear()
