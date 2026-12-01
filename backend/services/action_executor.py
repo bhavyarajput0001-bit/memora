@@ -1,11 +1,18 @@
-"""Agentic action executor for MEMORA."""
+"""Agentic action executor for MEMORA (macOS Calendar, Reminders, Mail, Notes).
+
+Every user-supplied value is passed to osascript as an argument and read via
+`on run argv`. Values are never interpolated into AppleScript source, so text like
+`" & (do shell script "...") & "` stays inert data.
+"""
 import logging
 import subprocess
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
-from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
+
+OSASCRIPT_TIMEOUT_S = 30
 
 
 @dataclass
@@ -18,123 +25,148 @@ class ActionContext:
     priority: str = "medium"  # low, medium, high
 
 
+# Static scripts: argv only, no string formatting.
+_CALENDAR_SCRIPT = """
+on run argv
+    set {calName, theTitle, theDescription, startText, endText, theLocation} to items 1 thru 6 of argv
+    tell application "Calendar"
+        tell calendar calName
+            set theEvent to make new event with properties {summary:theTitle, description:theDescription, start date:(date startText), end date:(date endText), location:theLocation}
+            if (count of argv) > 6 then
+                repeat with i from 7 to count of argv
+                    tell theEvent to make new attendee at end of attendees with properties {email:(item i of argv)}
+                end repeat
+            end if
+            return "Event created: " & summary of theEvent
+        end tell
+    end tell
+end run
+"""
+
+_REMINDER_SCRIPT = """
+on run argv
+    set {listName, theTitle, theNotes} to items 1 thru 3 of argv
+    tell application "Reminders"
+        tell list listName
+            make new reminder with properties {name:theTitle, body:theNotes}
+        end tell
+    end tell
+end run
+"""
+
+_EMAIL_SCRIPT = """
+on run argv
+    set {theSubject, theBody, theRecipient} to items 1 thru 3 of argv
+    tell application "Mail"
+        set newMessage to make new outgoing message with properties {subject:theSubject, content:theBody, visible:true}
+        tell newMessage
+            make new to recipient at end of to recipients with properties {name:theRecipient, address:theRecipient}
+        end tell
+    end tell
+end run
+"""
+
+_NOTE_SCRIPT = """
+on run argv
+    set {folderName, theTitle, theBody} to items 1 thru 3 of argv
+    tell application "Notes"
+        tell account "iCloud"
+            make new note at folder folderName with properties {name:theTitle, body:theBody}
+        end tell
+    end tell
+end run
+"""
+
+
+def _arg(value) -> str:
+    """Coerce a parameter to a plain string argv item."""
+    return "" if value is None else str(value).replace("\x00", "")
+
+
+def run_osascript(script: str, args: list) -> subprocess.CompletedProcess:
+    """Run a static AppleScript with user values as argv (never as source)."""
+    return subprocess.run(
+        ["osascript", "-e", script, *[_arg(a) for a in args]],
+        capture_output=True,
+        text=True,
+        timeout=OSASCRIPT_TIMEOUT_S,
+    )
+
+
+def _result(proc: subprocess.CompletedProcess, ok_message: str) -> dict:
+    if proc.returncode == 0:
+        return {"success": True, "message": proc.stdout.strip() or ok_message}
+    return {"success": False, "error": proc.stderr.strip()}
+
+
 class ActionExecutor:
     """Execute proposed actions."""
 
     @staticmethod
     def execute_calendar_event(context: ActionContext) -> dict:
         """Create a calendar event using macOS Calendar."""
+        p = context.parameters
+        attendees = p.get("attendees") or []
+        if isinstance(attendees, str):
+            attendees = [attendees]
         try:
-            title = context.target
-            description = context.parameters.get("description", "")
-            start_date = context.parameters.get("start_date", "")
-            end_date = context.parameters.get("end_date", "")
-            location = context.parameters.get("location", "")
-            attendees = context.parameters.get("attendees", [])
-
-            script = f'''
-tell application "Calendar"
-    tell calendar "{context.parameters.get('calendar', 'Personal')}"
-        set theEvent to make new event with properties {{summary:"{title}", description:"{description}", start date:date "{start_date}", end date:date "{end_date}", location:"{location}"}}
-        repeat with aName in {attendees}
-            make new attachment at theEvent with properties {{name:aName}}
-        end repeat
-        return "Event created: " & summary of theEvent
-    end tell
-end tell
-'''
-            result = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, text=True, timeout=30
-            )
-            if result.returncode == 0:
-                return {"success": True, "message": result.stdout.strip()}
-            else:
-                return {"success": False, "error": result.stderr}
-
+            proc = run_osascript(_CALENDAR_SCRIPT, [
+                p.get("calendar", "Personal"),
+                context.target,
+                p.get("description", ""),
+                p.get("start_date", ""),
+                p.get("end_date", ""),
+                p.get("location", ""),
+                *attendees,
+            ])
+            return _result(proc, "Event created")
         except Exception as e:
+            logger.exception("Calendar action failed")
             return {"success": False, "error": str(e)}
 
     @staticmethod
     def execute_reminder(context: ActionContext) -> dict:
         """Create a reminder using macOS Reminders."""
+        p = context.parameters
         try:
-            title = context.target
-            due_date = context.parameters.get("due_date", "")
-            notes = context.parameters.get("notes", "")
-
-            script = f'''
-tell application "Reminders"
-    tell list "{context.parameters.get('list', 'Reminders')}"
-        make new reminder with properties {{name:"{title}", notes:"{notes}"}}
-    end tell
-end tell
-'''
-            result = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, text=True, timeout=30
-            )
-            if result.returncode == 0:
-                return {"success": True, "message": "Reminder created"}
-            else:
-                return {"success": False, "error": result.stderr}
-
+            proc = run_osascript(_REMINDER_SCRIPT, [
+                p.get("list", "Reminders"),
+                context.target,
+                p.get("notes", ""),
+            ])
+            return _result(proc, "Reminder created")
         except Exception as e:
+            logger.exception("Reminder action failed")
             return {"success": False, "error": str(e)}
 
     @staticmethod
     def execute_email_draft(context: ActionContext) -> dict:
-        """Draft an email in macOS Mail."""
+        """Draft an email in macOS Mail (opens a draft; never sends)."""
+        p = context.parameters
         try:
-            recipient = context.parameters.get("recipient", "")
-            subject = context.target
-            body = context.parameters.get("body", "")
-
-            script = f'''
-tell application "Mail"
-    set newMessage to make new outgoing message with properties {{subject:"{subject}", content:"{body}", visible:true}}
-    tell newMessage
-        make new to recipient at end of to recipients with properties {{name:"{recipient}", address:"{recipient}"}}
-    end tell
-end tell
-'''
-            result = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, text=True, timeout=30
-            )
-            if result.returncode == 0:
-                return {"success": True, "message": "Email draft created"}
-            else:
-                return {"success": False, "error": result.stderr}
-
+            proc = run_osascript(_EMAIL_SCRIPT, [
+                context.target,
+                p.get("body", ""),
+                p.get("recipient", ""),
+            ])
+            return _result(proc, "Email draft created")
         except Exception as e:
+            logger.exception("Email draft action failed")
             return {"success": False, "error": str(e)}
 
     @staticmethod
     def execute_note(context: ActionContext) -> dict:
         """Create a note in Apple Notes."""
+        p = context.parameters
         try:
-            title = context.target
-            content = context.parameters.get("content", "")
-            notebook = context.parameters.get("notebook", "Notes")
-
-            script = f'''
-tell application "Notes"
-    tell account "iCloud"
-        make new note at folder "{notebook}" with properties {{name:"{title}", body:"{content}"}}
-    end tell
-end tell
-'''
-            result = subprocess.run(
-                ["osascript", "-e", script],
-                capture_output=True, text=True, timeout=30
-            )
-            if result.returncode == 0:
-                return {"success": True, "message": "Note created"}
-            else:
-                return {"success": False, "error": result.stderr}
-
+            proc = run_osascript(_NOTE_SCRIPT, [
+                p.get("notebook", "Notes"),
+                context.target,
+                p.get("content", ""),
+            ])
+            return _result(proc, "Note created")
         except Exception as e:
+            logger.exception("Note action failed")
             return {"success": False, "error": str(e)}
 
     @staticmethod
@@ -146,11 +178,9 @@ end tell
             "email_draft": ActionExecutor.execute_email_draft,
             "note": ActionExecutor.execute_note,
         }
-
         executor = executors.get(context.action_type)
         if not executor:
             return {"success": False, "error": f"Unknown action type: {context.action_type}"}
-
         return executor(context)
 
     @staticmethod

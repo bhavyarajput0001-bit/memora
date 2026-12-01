@@ -1,0 +1,4 @@
+# Optional: local embedding model. Heavy (torch). Without it MEMORA falls back to keyword (TF-IDF) search,
+# or set MEMORA_EMBEDDING_BACKEND=api to use an OpenAI-compatible embeddings endpoint instead.
+-r requirements.txt
+sentence-transformers>=3.3

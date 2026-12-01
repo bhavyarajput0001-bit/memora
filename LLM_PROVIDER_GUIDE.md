@@ -16,7 +16,7 @@ Your NVIDIA API key is already in the Hermes config. Use it directly:
 ### Environment Variables:
 ```env
 MEMORA_LLM_BASE_URL=https://integrate.api.nvidia.com/v1
-MEMORA_LLM_API_KEY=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
+MEMORA_LLM_API_KEY=nvapi-your-key-here
 MEMORA_LLM_MODEL=nvidia/nemotron-3-ultra-550b-a55b
 MEMORA_LLM_MODEL_FAST=nvidia/nemotron-3-ultra-550b-a55b
 MEMORA_LLM_MODEL_STRONG=nvidia/nemotron-3-ultra-550b-a55b
@@ -71,7 +71,7 @@ MEMORA_LLM_MODEL=auto
 # Test NVIDIA API
 curl -s -X POST https://integrate.api.nvidia.com/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer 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" \
+  -H "Authorization: Bearer $MEMORA_LLM_API_KEY" \
   -d '{"model":"nvidia/nemotron-3-ultra-550b-a55b","messages":[{"role":"user","content":"hi"}],"max_tokens":20}' \
   --max-time 30
 

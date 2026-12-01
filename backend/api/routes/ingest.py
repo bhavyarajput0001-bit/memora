@@ -1,13 +1,18 @@
 """MEMORA ingestion API route."""
-from fastapi import APIRouter, UploadFile, File, HTTPException
+import logging
+
+from fastapi import APIRouter, Depends, UploadFile, File, HTTPException
 from typing import Optional
 
+from backend.security import rate_limit
 from backend.services import ingestion
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/ingest", tags=["ingestion"])
 
 
-@router.post("/file")
+@router.post("/file", dependencies=[Depends(rate_limit)])
 async def ingest_file(
     file: UploadFile = File(...),
     title: Optional[str] = None,
@@ -37,10 +42,11 @@ async def ingest_file(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ingestion failed: {str(e)}")
+        logger.exception("Ingestion failed for %s", filename)
+        raise HTTPException(status_code=500, detail="Ingestion failed") from e
 
 
-@router.post("/text")
+@router.post("/text", dependencies=[Depends(rate_limit)])
 async def ingest_text(
     text: str,
     title: Optional[str] = None,
@@ -68,7 +74,8 @@ async def ingest_text(
             "facts_extracted": len(parsed.get("extraction", {}).get("facts", [])),
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ingestion failed: {str(e)}")
+        logger.exception("Ingestion failed for %s", filename)
+        raise HTTPException(status_code=500, detail="Ingestion failed") from e
 
 
 @router.get("/status")
