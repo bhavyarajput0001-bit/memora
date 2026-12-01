@@ -3,10 +3,11 @@
 Supports both standard and reasoning models via NVIDIA's API.
 """
 import json
+import re
 import time
 from typing import Any, Optional
 
-import requests
+import httpx
 
 from backend.config import (
     LLM_BASE_URL, LLM_API_KEY, LLM_MODEL_FAST, LLM_MODEL_STRONG,
@@ -19,10 +20,10 @@ class LLMError(Exception):
 
 
 def _headers() -> dict:
-    return {
-        "Authorization": f"Bearer {LLM_API_KEY}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Content-Type": "application/json"}
+    if LLM_API_KEY:
+        headers["Authorization"] = f"Bearer {LLM_API_KEY}"
+    return headers
 
 
 def chat(
@@ -34,7 +35,7 @@ def chat(
     timeout_s: Optional[float] = None,
     thinking: bool = False,
 ) -> dict:
-    """Call the NVIDIA NIM API. Returns the full response dict."""
+    """Call an OpenAI-compatible chat completions API. Returns the full response dict."""
     body: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -49,9 +50,7 @@ def chat(
 
     for attempt in range(3):
         try:
-            resp = requests.post(
-                url, headers=_headers(), json=body, timeout=timeout
-            )
+            resp = httpx.post(url, headers=_headers(), json=body, timeout=timeout)
             if resp.status_code == 200:
                 data = resp.json()
                 # Clean up reasoning_content if present
@@ -65,7 +64,7 @@ def chat(
                 time.sleep(wait)
                 continue
             raise LLMError(f"LLM returned {resp.status_code}: {resp.text[:500]}")
-        except requests.RequestException as e:
+        except httpx.HTTPError as e:
             if attempt < 2:
                 time.sleep(2)
                 continue
@@ -112,10 +111,10 @@ def list_models() -> list[dict]:
     """List available models from NVIDIA NIM API."""
     url = f"{LLM_BASE_URL}/models"
     try:
-        resp = requests.get(url, headers=_headers(), timeout=10)
+        resp = httpx.get(url, headers=_headers(), timeout=10)
         if resp.status_code == 200:
             return resp.json().get("data", [])
-    except:
+    except httpx.HTTPError:
         pass
     return []
 
@@ -132,4 +131,3 @@ def get_model_info() -> dict:
     }
 
 
-import re  # noqa: E402

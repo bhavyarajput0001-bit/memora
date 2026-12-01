@@ -8,12 +8,13 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.config import CORS_ORIGINS, DEMO_MODE
+from backend.config import API_KEY, AUTH_DISABLED, CORS_ORIGINS, DEMO_MODE
 from backend.db import init_db
-from backend.api.routes import (\
+from backend.security import require_api_key
+from backend.api.routes import (
     ingest_router,
     query_router,
     memory_router,
@@ -37,6 +38,10 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing MEMORA database...")
     init_db()
     logger.info("Database initialized successfully")
+    if AUTH_DISABLED:
+        logger.warning("MEMORA_AUTH_DISABLED=true: API is unauthenticated (local dev only)")
+    elif not API_KEY:
+        logger.error("MEMORA_API_KEY is not set: all /api routes will return 503")
     
     # Warm up embedding cache
     logger.info("Warming up embedding cache...")
@@ -65,26 +70,30 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware
+# CORS: explicit allow-list (MEMORA_CORS_ORIGINS). Auth is a header, not cookies.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS if CORS_ORIGINS != ["*"] else ["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
 
-# Include routers
-app.include_router(ingest_router)
-app.include_router(query_router)
-app.include_router(memory_router)
-app.include_router(timeline_router)
-app.include_router(conflicts_router)
-app.include_router(sources_router)
-app.include_router(actions_router)
-app.include_router(documents_router)
-app.include_router(connectors_router)
-app.include_router(graph_router)
+# Every /api router requires X-API-Key. /health and / stay public.
+_protected = [Depends(require_api_key)]
+for _router in (
+    ingest_router,
+    query_router,
+    memory_router,
+    timeline_router,
+    conflicts_router,
+    sources_router,
+    actions_router,
+    documents_router,
+    connectors_router,
+    graph_router,
+):
+    app.include_router(_router, dependencies=_protected)
 
 
 @app.get("/health")
@@ -125,6 +134,5 @@ if __name__ == "__main__":
         "backend.app:app",
         host=HOST,
         port=PORT,
-        reload=DEMO_MODE,
         log_level="info",
     )

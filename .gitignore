@@ -83,3 +83,6 @@ tmp/
 .turbo/
 .vercel
 .env*
+
+# Local virtualenv
+.venv/

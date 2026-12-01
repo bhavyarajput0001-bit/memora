@@ -26,7 +26,7 @@ from backend.services import retrieval
 from backend.services import conflict as conflict_service
 from backend.llm import chat, LLMError
 from backend.utils import generate_id, utcnow, truncate_text
-from backend.security.middleware import is_safe_input, sanitize_input, sanitize_response, check_rate_limit
+from backend.security import validate_query, sanitize_response
 
 logger = logging.getLogger(__name__)
 
@@ -96,39 +96,21 @@ RULES:
 
 
 def query(query_text: str, user_id: Optional[str] = None) -> dict:
-    """Execute a secure query pipeline with input validation."""
+    """Run the query pipeline. Rate limiting/auth happen at the route layer."""
     start_time = time.time()
     request_id = generate_id("req_")
     
-    # Normalize query for cache key
-    cache_key = query_text.strip().lower()
-    
-    # SECURITY: Input validation
-    is_safe, error = is_safe_input(query_text)
-    if not is_safe:
-        logger.warning(f"Rejected query: {error} from user {user_id}")
+    try:
+        safe_query = validate_query(query_text)
+    except ValueError as e:
         return {
             "request_id": request_id,
-            "query": query_text[:100],
-            "error": error,
+            "query": (query_text or "")[:100],
+            "error": str(e),
             "status": "rejected",
-            "security_check": "blocked",
         }
-    
-    # SECURITY: Check rate limit
-    if user_id:
-        rate_ok, rate_error = check_rate_limit(user_id)
-        if not rate_ok:
-            return {
-                "request_id": request_id,
-                "query": query_text[:100],
-                "error": rate_error,
-                "status": "rate_limited",
-            }
-    
-    # Sanitize input
-    safe_query = sanitize_input(query_text)
-    
+    cache_key = safe_query.lower()
+
     # Check query cache first
     cached = _get_cached_query(cache_key)
     if cached:
@@ -195,7 +177,6 @@ def query(query_text: str, user_id: Optional[str] = None) -> dict:
             "retrieval_duration_ms": duration_ms,
             "num_candidates": len(evidence),
             "suggested_actions": _suggest_actions(answer, intent),
-            "security_check": "passed",
         }
         
         # Cache the result (use normalized key)
@@ -211,7 +192,6 @@ def query(query_text: str, user_id: Optional[str] = None) -> dict:
             "confidence": 0.0,
             "status": "error",
             "error": "Internal error",  # Don't leak actual error details
-            "security_check": "error_handled",
         }
 
 
