@@ -59,7 +59,12 @@ async def lifespan(app: FastAPI):
         from backend.services import demo_data
         asyncio.create_task(demo_data.seed_demo_data())
     
+    from backend.services import jobs
+    jobs.recover()
+
     yield
+
+    jobs.shutdown()
     
     logger.info("MEMORA shutting down")
 

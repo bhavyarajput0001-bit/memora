@@ -1,9 +1,9 @@
 """MEMORA connector API routes."""
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from pydantic import BaseModel
 from typing import Optional
 
-from backend.connectors.manager import ConnectorManager, ConnectorConfig
+from backend.connectors.manager import ConnectorManager
 
 router = APIRouter(prefix="/api/v1/connectors", tags=["connectors"])
 
@@ -50,9 +50,7 @@ def get_connector_status():
     return mgr.get_stats()
 
 
-@router.post("/run")
-def run_connectors(request: ConnectorRunRequest):
-    """Run connectors and return results."""
+def _configure(request: ConnectorRunRequest) -> ConnectorManager:
     mgr = get_connector_manager()
     if request.gmail:
         mgr.config.gmail_email = request.gmail.email
@@ -60,95 +58,46 @@ def run_connectors(request: ConnectorRunRequest):
         mgr.config.gmail_folder = request.gmail.folder
         mgr.config.gmail_unread_only = request.gmail.unread_only
         mgr.config.gmail_limit = request.gmail.limit
+        mgr._gmail = None  # rebuild with the new credentials
     if request.calendar:
         mgr.config.calendar_days_back = request.calendar.days_back
         mgr.config.calendar_days_forward = request.calendar.days_forward
+        mgr._calendar = None
     if request.notes:
         mgr.config.notes_notebook = request.notes.notebook
         mgr.config.notes_days_back = request.notes.days_back
         mgr.config.notes_limit = request.notes.limit
-
+        mgr._notes = None
     mgr.config.enabled = True
-    results = mgr.run_all()
-    return {"success": True, "results": results}
+    return mgr
+
+
+def _forget_secrets(mgr: ConnectorManager) -> None:
+    """Don't keep the Gmail app password in memory between requests."""
+    mgr.config.gmail_app_password = None
+    if mgr._gmail is not None:
+        try:
+            mgr._gmail.disconnect()
+        except Exception:
+            pass
+        mgr._gmail = None
+
+
+@router.post("/run")
+def run_connectors(request: ConnectorRunRequest):
+    """Fetch from connectors and report counts (nothing is stored)."""
+    mgr = _configure(request)
+    try:
+        return {"success": True, "results": mgr.run_all()}
+    finally:
+        _forget_secrets(mgr)
 
 
 @router.post("/ingest")
 def ingest_from_connectors(request: ConnectorRunRequest):
-    """Run connectors and ingest all fetched items into MEMORA."""
-    mgr = get_connector_manager()
-    if request.gmail:
-        mgr.config.gmail_email = request.gmail.email
-        mgr.config.gmail_app_password = request.gmail.app_password
-        mgr.config.gmail_folder = request.gmail.folder
-        mgr.config.gmail_unread_only = request.gmail.unread_only
-        mgr.config.gmail_limit = request.gmail.limit
-    if request.calendar:
-        mgr.config.calendar_days_back = request.calendar.days_back
-        mgr.config.calendar_days_forward = request.calendar.days_forward
-    if request.notes:
-        mgr.config.notes_notebook = request.notes.notebook
-        mgr.config.notes_days_back = request.notes.days_back
-        mgr.config.notes_limit = request.notes.limit
-
-    mgr.config.enabled = True
-    results = mgr.run_all()
-
-    # Ingest all fetched items
-    from backend.services import ingestion
-    total_ingested = 0
-    errors = []
-
-    for source, items in results.items():
-        count = items.get("items", 0)
-        if count > 0:
-            # Get the connector and ingest items
-            if source == "gmail":
-                gmail = mgr.get_gmail()
-                if gmail:
-                    emails = gmail.fetch(limit=count)
-                    for email_data in emails:
-                        try:
-                            parsed = ingestion.ingest(
-                                email_data["full_text"].encode(),
-                                email_data["filename"]
-                            )
-                            doc_id = ingestion.persist_document(parsed)
-                            total_ingested += 1
-                        except Exception as e:
-                            errors.append(f"Gmail ingest error: {e}")
-            elif source == "calendar":
-                calendar = mgr.get_calendar()
-                if calendar:
-                    events = calendar.fetch()
-                    for evt in events:
-                        try:
-                            parsed = ingestion.ingest(
-                                evt["full_text"].encode(),
-                                evt["filename"]
-                            )
-                            doc_id = ingestion.persist_document(parsed)
-                            total_ingested += 1
-                        except Exception as e:
-                            errors.append(f"Calendar ingest error: {e}")
-            elif source == "notes":
-                notes = mgr.get_notes()
-                if notes:
-                    note_items = notes.fetch(limit=count)
-                    for note in note_items:
-                        try:
-                            parsed = ingestion.ingest(
-                                note["full_text"].encode(),
-                                note["filename"]
-                            )
-                            doc_id = ingestion.persist_document(parsed)
-                            total_ingested += 1
-                        except Exception as e:
-                            errors.append(f"Notes ingest error: {e}")
-
-    return {
-        "success": True,
-        "total_ingested": total_ingested,
-        "errors": errors,
-        "connector_results": results,
-    }
+    """Fetch from connectors and queue every item for ingestion."""
+    mgr = _configure(request)
+    try:
+        return {"success": True, **mgr.ingest_from_connectors()}
+    finally:
+        _forget_secrets(mgr)

@@ -156,6 +156,33 @@ export interface IngestResult {
   message?: string;
 }
 
+export interface IngestJob {
+  job_id: string;
+  filename: string;
+  source: string;
+  status: 'queued' | 'processing' | 'done' | 'duplicate' | 'failed';
+  document_id: string | null;
+  result: IngestResult | null;
+  error: string | null;
+  created_at: string | null;
+  finished_at: string | null;
+}
+
+export interface MemoryAction {
+  id: string;
+  type: 'create_reminder' | 'create_task' | 'draft_email' | 'generate_summary' | 'review_conflict';
+  title: string;
+  description: string;
+  based_on?: string | null;
+  evidence?: string | null;
+  scheduled_for?: string | null;
+  parameters: Record<string, unknown>;
+  status: 'proposed' | 'approved' | 'executed' | 'rejected' | 'failed';
+  result?: Record<string, any> | null;
+  created_at: string | null;
+  executed_at: string | null;
+}
+
 export interface ApiResult<T> {
   success: boolean;
   data: T;
@@ -234,14 +261,54 @@ const api = {
   getSources: (limit = 100) => get<{ sources: Source[]; count: number; total: number }>(`/v1/sources?limit=${limit}`),
   getSource: (id: string) => get<any>(`/v1/sources/${encodeURIComponent(id)}`),
 
-  // Ingest — raw FormData, never JSON
+  // Ingest — raw FormData, never JSON. Returns a queued job (202) or, for duplicates, a finished one.
   ingestFile: (file: File, options?: { title?: string }) => {
     const form = new FormData();
     form.append('file', file);
     if (options?.title) form.append('title', options.title);
-    return call<IngestResult>('/v1/ingest/file', { method: 'POST', body: form });
+    return call<IngestJob>('/v1/ingest/file', { method: 'POST', body: form });
   },
-  ingestText: (text: string, title?: string) => send<IngestResult>('POST', '/v1/ingest/text', { text, title }),
+  ingestText: (text: string, title?: string) => send<IngestJob>('POST', '/v1/ingest/text', { text, title }),
+  getIngestJob: (jobId: string) => get<IngestJob>(`/v1/ingest/jobs/${encodeURIComponent(jobId)}`),
+
+  /** Poll a job until it finishes (or `timeoutMs` passes). */
+  waitForJob: async (jobId: string, onUpdate?: (job: IngestJob) => void, timeoutMs = 600_000): Promise<ApiResult<IngestJob>> => {
+    const deadline = Date.now() + timeoutMs;
+    let delay = 500;
+    while (Date.now() < deadline) {
+      const res = await get<IngestJob>(`/v1/ingest/jobs/${encodeURIComponent(jobId)}`);
+      if (!res.success) return res;
+      onUpdate?.(res.data);
+      if (['done', 'duplicate', 'failed'].includes(res.data.status)) return res;
+      await new Promise((r) => setTimeout(r, delay));
+      delay = Math.min(delay * 1.5, 3000);
+    }
+    return { success: false, data: {} as IngestJob, error: 'Timed out waiting for ingestion' };
+  },
+
+  // Connectors (Gmail credentials are used once by the backend and not stored)
+  syncConnectors: (body: {
+    gmail?: { email: string; app_password: string; limit?: number };
+    calendar?: Record<string, never>;
+    notes?: Record<string, never>;
+  }) =>
+    send<{
+      success: boolean;
+      queued: number;
+      duplicates: number;
+      errors: string[];
+      job_ids: string[];
+      connector_results: Record<string, { items: number; status: string }>;
+    }>('POST', '/v1/connectors/ingest', body),
+
+  // Actions
+  getActions: (status?: string) =>
+    get<{ actions: MemoryAction[]; count: number }>(`/v1/actions${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  suggestActions: () => send<{ created: MemoryAction[]; count: number }>('POST', '/v1/actions/suggest'),
+  approveAction: (id: string) => send<{ action: MemoryAction }>('POST', `/v1/actions/${encodeURIComponent(id)}/approve`),
+  rejectAction: (id: string) => send<{ action: MemoryAction }>('POST', `/v1/actions/${encodeURIComponent(id)}/reject`),
+  executeAction: (id: string) =>
+    send<{ success: boolean; action: MemoryAction }>('POST', `/v1/actions/${encodeURIComponent(id)}/execute`),
 };
 
 export { api };

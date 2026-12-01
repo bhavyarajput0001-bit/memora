@@ -189,6 +189,28 @@ class Action(Base):
     executed_at = Column(DateTime)
 
 
+class IngestJob(Base):
+    """A queued/processed upload. The pending file lives on disk until the worker finishes."""
+    __tablename__ = "ingest_jobs"
+
+    id = Column(String, primary_key=True)
+    filename = Column(String, nullable=False)
+    title = Column(String)
+    source = Column(String, default="upload")  # upload, text, gmail, calendar, notes
+    status = Column(String, default="queued", nullable=False)  # queued, processing, done, duplicate, failed
+    pending_path = Column(String)
+    document_id = Column(String)
+    result_json = Column(JSON)
+    error = Column(Text)
+    created_at = Column(DateTime, default=utcnow)
+    started_at = Column(DateTime)
+    finished_at = Column(DateTime)
+
+    __table_args__ = (
+        Index("ix_ingest_jobs_status", "status"),
+    )
+
+
 class Trace(Base):
     """Lightweight internal tracing for every query."""
     __tablename__ = "traces"

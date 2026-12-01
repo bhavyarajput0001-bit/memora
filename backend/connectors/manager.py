@@ -1,9 +1,12 @@
 """Connector orchestration and scheduling for MEMORA."""
 import logging
+import os
+
+from backend.utils import utcnow
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from backend.connectors.gmail import GmailConnector
 from backend.connectors.calendar import CalendarConnector
@@ -72,46 +75,37 @@ class ConnectorManager:
             )
         return self._notes
 
-    def run_all(self) -> dict[str, dict]:
-        """Run all enabled connectors and return results."""
-        results = {}
-
-        gmail = self.get_gmail()
-        if gmail:
+    def fetch_all(self) -> tuple[dict[str, list[dict]], dict[str, dict]]:
+        """Fetch from every enabled connector once. Returns (items by source, run stats)."""
+        sources = (
+            ("gmail", self.get_gmail, lambda c: c.fetch(limit=self.config.gmail_limit, folder=self.config.gmail_folder,
+                                                       unread_only=self.config.gmail_unread_only)),
+            ("calendar", self.get_calendar, lambda c: c.fetch()),
+            ("notes", self.get_notes, lambda c: c.fetch(limit=self.config.notes_limit)),
+        )
+        items_by_source: dict[str, list[dict]] = {}
+        results: dict[str, dict] = {}
+        for name, getter, fetch in sources:
+            connector = getter()
+            if not connector:
+                continue
             t0 = time.time()
-            items = gmail.fetch(limit=self.config.gmail_limit)
-            results["gmail"] = {
-                "items": len(items),
-                "duration_s": round(time.time() - t0, 2),
-                "status": "success" if items else "empty",
-            }
-            self._last_run_times["gmail"] = datetime.utcnow()
-
-        calendar = self.get_calendar()
-        if calendar:
-            t0 = time.time()
-            items = calendar.fetch()
-            results["calendar"] = {
-                "items": len(items),
-                "duration_s": round(time.time() - t0, 2),
-                "status": "success" if items else "empty",
-            }
-            self._last_run_times["calendar"] = datetime.utcnow()
-
-        notes = self.get_notes()
-        if notes:
-            t0 = time.time()
-            items = notes.fetch(limit=self.config.notes_limit)
-            results["notes"] = {
-                "items": len(items),
-                "duration_s": round(time.time() - t0, 2),
-                "status": "success" if items else "empty",
-            }
-            self._last_run_times["notes"] = datetime.utcnow()
-
+            try:
+                items = fetch(connector) or []
+                status = "success" if items else "empty"
+            except Exception as e:  # one broken connector must not stop the others
+                logger.warning("Connector %s failed: %s", name, e)
+                items, status = [], "error"
+            items_by_source[name] = items
+            results[name] = {"items": len(items), "duration_s": round(time.time() - t0, 2), "status": status}
+            self._last_run_times[name] = utcnow()
         self._stats = results
-        logger.info(f"Connector run complete: {results}")
-        return results
+        logger.info("Connector run complete: %s", results)
+        return items_by_source, results
+
+    def run_all(self) -> dict[str, dict]:
+        """Fetch from all enabled connectors and return per-source stats (no ingestion)."""
+        return self.fetch_all()[1]
 
     def get_stats(self) -> dict:
         """Get connector statistics."""
@@ -134,11 +128,30 @@ class ConnectorManager:
         }
         return stats
 
-    def ingest_from_connectors(self, connector_manager=None) -> int:
-        """Run connectors and ingest all fetched items. Returns total items ingested."""
-        if connector_manager is None:
-            connector_manager = self
-        total = 0
-        for source, items in self.run_all().items():
-            total += items.get("items", 0)
-        return total
+    def ingest_from_connectors(self) -> dict:
+        """Fetch from all enabled connectors and queue every item for ingestion.
+
+        Items are stored as text documents; re-runs are cheap because unchanged
+        items dedupe by content hash.
+        """
+        from backend.services import jobs
+
+        items_by_source, results = self.fetch_all()
+        summary = {"queued": 0, "duplicates": 0, "errors": [], "job_ids": []}
+        for source, items in items_by_source.items():
+            for item in items:
+                text = (item.get("full_text") or "").strip()
+                if not text:
+                    continue
+                base = os.path.splitext(item.get("filename") or f"{source}_item")[0]
+                try:
+                    job = jobs.enqueue(text.encode("utf-8"), f"{base}.txt", item.get("title"), source=source)
+                except ValueError as e:
+                    summary["errors"].append(f"{source}: {e}")
+                    continue
+                if job["status"] == "duplicate":
+                    summary["duplicates"] += 1
+                else:
+                    summary["queued"] += 1
+                    summary["job_ids"].append(job["job_id"])
+        return {**summary, "connector_results": results}
