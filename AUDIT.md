@@ -143,4 +143,10 @@ Suggested sequence: (1) revoke key + delete dead config → (2) fix deps so back
 - Routes: blocking handlers are sync (threadpool) (34); N+1s removed and limits capped (40, 43, 44); upload size checked while reading (46); embeddings default to API backend when configured (45).
 - Frontend: single streaming proxy `app/api/[...path]` replaces all mock routes (48, 55); typed client surfaces errors (49, 50); Ask page wired to `/api/v1/query` (47); dashboard is one call (51); graph demo fallback removed (52 — Actions page still mock); CSP tightened (33); calendar CRUD backed by `/api/v1/events`.
 
-**Still open:** 29–30 (Postgres/pgvector + Alembic), 35 (background ingest jobs), 52 (Actions page), 53 (`ignoreBuildErrors`), 54, 56, P3 hygiene, connector "ingest" only counts items.
+**Jobs, connectors, actions — done** (`feat/jobs-connectors-actions`):
+- Background ingestion (35): uploads return 202 + job; one worker thread; crash-interrupted jobs re-queued on startup; `?wait=true` for serverless/scripts; upload dialog shows per-file progress.
+- Connectors now ingest: fetched Gmail/Calendar/Notes items are queued as documents (dedupe makes re-runs cheap); Gmail auto-connects; app password used once and dropped.
+- Actions page on real data (52): suggestions from upcoming deadlines and unresolved conflicts, approve → run; reminders become timeline events, summaries run the query pipeline, emails are drafts only.
+- `ignoreBuildErrors` removed and all type errors fixed (53).
+
+**Still open:** 29–30 (Postgres/pgvector + Alembic — needs a database provisioned), 54, 56, P3 hygiene.

@@ -71,7 +71,7 @@ def fresh(monkeypatch):
 
 
 def upload(client, auth, name, text):
-    r = client.post("/api/v1/ingest/file", headers=auth, files={"file": (name, text.encode(), "text/plain")})
+    r = client.post("/api/v1/ingest/file?wait=true", headers=auth, files={"file": (name, text.encode(), "text/plain")})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -310,3 +310,120 @@ def test_manual_events_crud(client, auth, fresh):
     assert client.delete(f"/api/v1/events/{ev['id']}", headers=auth).status_code == 200
     assert client.delete(f"/api/v1/events/{ev['id']}", headers=auth).status_code == 404
     assert client.post("/api/v1/events", headers=auth, json={"title": "x", "date": "tomorrow"}).status_code == 422
+
+
+# --- background jobs ------------------------------------------------------
+def _poll(client, auth, job_id, timeout=10.0):
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        job = client.get(f"/api/v1/ingest/jobs/{job_id}", headers=auth).json()
+        if job["status"] in ("done", "duplicate", "failed"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} did not finish")
+
+
+def test_upload_is_queued_and_completes_in_background(client, auth, fresh):
+    r = client.post("/api/v1/ingest/file", headers=auth, files={"file": ("notes.txt", DOC1.encode(), "text/plain")})
+    assert r.status_code == 202
+    job = _poll(client, auth, r.json()["job_id"])
+    assert job["status"] == "done" and job["result"]["chunks_created"] >= 1
+    assert client.get("/api/v1/ingest/jobs", headers=auth).json()["jobs"][0]["job_id"] == job["job_id"]
+    again = client.post("/api/v1/ingest/file", headers=auth, files={"file": ("copy.txt", DOC1.encode(), "text/plain")})
+    assert again.status_code == 200 and again.json()["status"] == "duplicate"
+
+
+def test_interrupted_jobs_are_recovered(client, auth, fresh):
+    from backend.db import get_session
+    from backend.models import IngestJob
+    from backend.services import jobs
+    jobs.PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    pending = jobs.PENDING_DIR / "job_crash_rahul.txt"
+    pending.write_bytes(DOC2.encode())
+    with get_session() as db:
+        db.add(IngestJob(id="job_crash", filename="rahul.txt", status="processing", pending_path=str(pending)))
+        db.commit()
+    assert jobs.recover() == 1
+    job = _poll(client, auth, "job_crash")
+    assert job["status"] == "done" and not pending.exists()
+
+
+def test_failed_job_reports_error(client, auth, fresh, monkeypatch):
+    from backend.services import ingestion
+
+    def boom(*a, **k):
+        raise RuntimeError("parser exploded")
+
+    monkeypatch.setattr(ingestion, "ingest_file", boom)
+    r = client.post("/api/v1/ingest/file?wait=true", headers=auth, files={"file": ("x.txt", b"hello", "text/plain")})
+    assert r.status_code == 422 and "RuntimeError" in r.json()["detail"]
+
+
+def test_connectors_queue_fetched_items(client, auth, fresh, monkeypatch):
+    from backend.api.routes import connectors as routes
+    from backend.services import jobs
+
+    class FakeNotes:
+        def fetch(self, limit=100):
+            return [
+                {"filename": "note_Atlas.txt", "title": "Atlas", "full_text": DOC2},
+                {"filename": "note_Empty.txt", "title": "Empty", "full_text": "  "},
+            ]
+
+    class FakeCalendar:
+        def fetch(self):
+            return [{"filename": "event_Demo.ics", "title": "Demo", "full_text": "Event: Atlas demo\nStart: 2026-09-26"}]
+
+    mgr = routes.get_connector_manager()
+    monkeypatch.setattr(mgr, "get_gmail", lambda: None)
+    monkeypatch.setattr(mgr, "get_notes", lambda: FakeNotes())
+    monkeypatch.setattr(mgr, "get_calendar", lambda: FakeCalendar())
+    out = client.post("/api/v1/connectors/ingest", headers=auth, json={"calendar": {}, "notes": {}}).json()
+    assert out["queued"] == 2 and out["duplicates"] == 0
+    for job_id in out["job_ids"]:
+        assert jobs.wait(job_id, 10)["status"] == "done"
+    names = {d["filename"] for d in client.get("/api/v1/documents", headers=auth).json()["documents"]}
+    assert names == {"note_Atlas.txt", "event_Demo.txt"}
+    rerun = client.post("/api/v1/connectors/ingest", headers=auth, json={"calendar": {}, "notes": {}}).json()
+    assert rerun["queued"] == 0 and rerun["duplicates"] == 2
+
+
+# --- actions --------------------------------------------------------------
+def test_actions_suggest_approve_execute(client, auth, fresh, monkeypatch):
+    from datetime import date, timedelta
+    from backend.services import extraction
+    due = (date.today() + timedelta(days=10)).isoformat()
+
+    def stub(messages, **k):
+        return _reply({"entities": [{"name": "Orion Launch", "type": "PROJECT"}],
+                       "facts": [{"subject": "Orion Launch", "predicate": "has_deadline", "object": due}]})
+
+    monkeypatch.setattr(extraction, "chat", stub)
+    upload(client, auth, "orion.txt", f"Orion launch deadline is {due}.")
+    upload(client, auth, "notes.txt", DOC1)  # past deadline: no reminder
+
+    created = client.post("/api/v1/actions/suggest", headers=auth).json()["created"]
+    assert [a["type"] for a in created] == ["create_reminder"]
+    action = created[0]
+    assert action["status"] == "proposed" and action["evidence"] == "orion.txt"
+    assert client.post("/api/v1/actions/suggest", headers=auth).json()["count"] == 0  # de-duplicated
+
+    assert client.post(f"/api/v1/actions/{action['id']}/execute", headers=auth).status_code == 400  # not approved
+    assert client.post(f"/api/v1/actions/{action['id']}/approve", headers=auth).json()["action"]["status"] == "approved"
+    done = client.post(f"/api/v1/actions/{action['id']}/execute", headers=auth).json()
+    assert done["success"] and done["action"]["result"]["type"] == "event"
+    titles = [e["title"] for e in client.get("/api/v1/timeline?days=60", headers=auth).json()["events"]]
+    assert "Reminder: Orion Launch deadline" in titles
+    assert client.get("/api/v1/actions?status=executed", headers=auth).json()["count"] == 1
+    assert client.post("/api/v1/actions/nope/approve", headers=auth).status_code == 404
+
+
+def test_conflicts_become_review_suggestions(client, auth, fresh):
+    upload(client, auth, "notes.txt", DOC1)
+    upload(client, auth, "rahul.txt", DOC2)
+    created = client.post("/api/v1/actions/suggest", headers=auth).json()["created"]
+    review = [a for a in created if a["type"] == "review_conflict"]
+    assert len(review) == 1 and "Project Atlas" in review[0]["title"]
+    rejected = client.post(f"/api/v1/actions/{review[0]['id']}/reject", headers=auth).json()["action"]
+    assert rejected["status"] == "rejected"

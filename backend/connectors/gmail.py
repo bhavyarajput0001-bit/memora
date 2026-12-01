@@ -53,8 +53,8 @@ class GmailConnector(BaseConnector):
         unread_only: bool = False,
     ) -> list[dict]:
         """Fetch emails from Gmail."""
-        if not self._mail:
-            raise RuntimeError("Not connected. Call connect() first.")
+        if not self._mail and not self.connect():
+            raise RuntimeError("Gmail login failed (check the address and app password)")
 
         messages = []
         try:
